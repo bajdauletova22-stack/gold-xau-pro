@@ -23,7 +23,7 @@ jobs:
           python-version: '3.11'
 
       - name: Restore Signal History
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: signal_state.json
           key: gold-state-${{ github.run_id }}-${{ github.run_attempt }}
@@ -42,7 +42,7 @@ jobs:
 
       - name: Save Signal History
         if: success() && hashFiles('signal_state.json') != ''
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: signal_state.json
           key: gold-state-${{ github.run_id }}-${{ github.run_attempt }}
