@@ -8,10 +8,14 @@ from pathlib import Path
 from datetime import datetime, timezone
 
 # GOLD XAU PRO V4
+
 BALANCE = 2000
-RISK = 0.03
+RISK = 0.25
 CONTRACT = 100
-RR = [0.25, 0.5, 1, 1.5, 1.75]
+RR = [0.5, 1.0, 2.0, 3.0, 3.5]
+FIXED_LOT = 0.03
+MAX_RISK = 500
+
 API_LIMIT = 800
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -382,34 +386,30 @@ def main():
         print("Low setup score:", score)
         return
 
-    a = atr(m5)
+    a = atr(m15) 
 
     if side == "BUY":
-        sl = round(swept["l"] - 0.2*a, 2)
+        sl = round(swept["l"] - 0.5*a, 2)
         distance = entry - sl
         direction = 1
     else:
-        sl = round(swept["h"] + 0.2*a, 2)
+        sl = round(swept["h"] + 0.5*a, 2)
         distance = sl - entry
         direction = -1
 
-    if distance <= 0 or not 0.5*a <= distance <= 3*a:
+    
+    if distance <= 0 or not 1.5*a <= distance <= 4*a:
         print("Invalid stop distance")
         return
 
-    units = math.floor(
-        BALANCE * RISK / (distance * CONTRACT) * 100
-    )
+    part = FIXED_LOT
+    lot = round(part * 5, 2)
+    risk = lot * distance * CONTRACT
 
-    part_units = units // 5
-
-    if part_units < 1:
-        print("Stop too wide for five positions")
+    if risk > MAX_RISK:
+        print("Risk exceeds $500")
         return
 
-    part = part_units / 100
-    lot = part * 5
-    risk = lot * distance * CONTRACT
 
     targets = [
         round(entry + direction * distance * r, 2)
@@ -429,7 +429,7 @@ def main():
     icon = "🟢" if side == "BUY" else "🔴"
 
     lines = [
-        "🏆 GOLD XAU PRO V4",
+        "🏆 GOLD XAU PRO V5",
         "⚡ AGGRESSIVE INTRADAY",
         "",
         f"{icon} {side} XAUUSD",
@@ -453,7 +453,7 @@ def main():
         f"TOTAL LOT: {lot:.2f}",
         f"RISK: ${risk:.2f}",
         f"ALL TP TARGET: ${profit:.2f}",
-        "Weighted RR: 1:1",
+        f"Weighted RR: 1:{profit/risk:.2f}",
         "",
         f"H4/H1 TREND: {side}",
         f"EMA 200: {e200:.2f}",
