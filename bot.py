@@ -3,7 +3,7 @@ import json
 import math
 import urllib.request
 import urllib.parse
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -13,6 +13,8 @@ BALANCE = 2000
 RISK = 0.03
 RR = 3
 CONTRACT = 100
+
+NOW = datetime.now(timezone.utc)
 
 def send(text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
@@ -24,160 +26,196 @@ def send(text):
         url, data=data,
         headers={"Content-Type": "application/json"}
     )
-    with urllib.request.urlopen(req, timeout=30):
-        pass
+    with urllib.request.urlopen(req, timeout=30) as r:
+        if not json.load(r).get("ok"):
+            raise RuntimeError("Telegram error")
 
-def candles(tf, minutes):
+def candles(interval, minutes):
     params = urllib.parse.urlencode({
         "symbol": "XAU/USD",
-        "interval": tf,
-        "outputsize": 200,
+        "interval": interval,
+        "outputsize": 150,
         "timezone": "UTC",
         "apikey": API_KEY
     })
     url = "https://api.twelvedata.com/time_series?" + params
-    try:
-        with urllib.request.urlopen(url, timeout=30) as r:
-            result = json.load(r)
-    except Exception:
-        raise RuntimeError("Ошибка API") from None
 
-    if not result.get("values"):
-        raise RuntimeError("Нет котировок")
+    with urllib.request.urlopen(url, timeout=30) as r:
+        data = json.load(r)
 
-    now = datetime.now(timezone.utc)
-    rows = []
+    if "values" not in data:
+        raise RuntimeError("Market data unavailable")
 
-    for c in reversed(result["values"]):
-        t = datetime.strptime(
-            c["datetime"], "%Y-%m-%d %H:%M:%S"
+    result = []
+    for v in reversed(data["values"]):
+        t = datetime.fromisoformat(
+            v["datetime"]
         ).replace(tzinfo=timezone.utc)
 
-        end = t + timedelta(minutes=minutes)
+        age = (NOW - t).total_seconds()
 
-        if end <= now:
-            rows.append({
-                "t": end,
-                "o": float(c["open"]),
-                "h": float(c["high"]),
-                "l": float(c["low"]),
-                "c": float(c["close"])
+        if age >= minutes * 60:
+            result.append({
+                "t": t,
+                "o": float(v["open"]),
+                "h": float(v["high"]),
+                "l": float(v["low"]),
+                "c": float(v["close"])
             })
 
-    if len(rows) < 100:
-        raise RuntimeError("Мало свечей")
+    if len(result) < 60:
+        raise RuntimeError("Not enough candles")
 
-    age = (now - rows[-1]["t"]).total_seconds()
+    age = (NOW - result[-1]["t"]).total_seconds()
+    if age > minutes * 120 + 180:
+        raise RuntimeError("Stale market data")
 
-    if age > minutes * 120:
-        raise RuntimeError("Котировки устарели")
+    return result
 
-    return rows
-
-def ema(values, n):
-    k = 2 / (n + 1)
+def ema(values, period):
     e = values[0]
+    k = 2 / (period + 1)
     for v in values[1:]:
         e = v * k + e * (1 - k)
     return e
 
-def trend(rows):
-    closes = [x["c"] for x in rows]
-    fast = ema(closes, 20)
-    slow = ema(closes, 50)
-
-    if closes[-1] > fast > slow:
-        return "BUY"
-    if closes[-1] < fast < slow:
-        return "SELL"
-    return "WAIT"
-
-def atr(rows):
+def atr(bars, period=14):
     tr = []
-    for i in range(1, len(rows)):
-        c = rows[i]
-        p = rows[i-1]["c"]
+    for i in range(1, len(bars)):
+        b = bars[i]
+        p = bars[i-1]["c"]
         tr.append(max(
-            c["h"] - c["l"],
-            abs(c["h"] - p),
-            abs(c["l"] - p)
+            b["h"] - b["l"],
+            abs(b["h"] - p),
+            abs(b["l"] - p)
         ))
-    return sum(tr[-14:]) / 14
+    return sum(tr[-period:]) / period
 
-def analyze():
+def trend(bars):
+    c = [b["c"] for b in bars]
+    fast = ema(c, 20)
+    slow = ema(c, 50)
+    if c[-1] > fast > slow:
+        return "BUY"
+    if c[-1] < fast < slow:
+        return "SELL"
+    return None
+
+def sweep(bars, side):
+    for i in range(len(bars)-1, len(bars)-5, -1):
+        b = bars[i]
+        prev = bars[i-10:i]
+        low = min(x["l"] for x in prev)
+        high = max(x["h"] for x in prev)
+
+        if side == "BUY":
+            if b["l"] < low and b["c"] > low:
+                return b
+
+        if side == "SELL":
+            if b["h"] > high and b["c"] < high:
+                return b
+
+    return None
+
+def setup(bars, side, swept):
+    last = bars[-1]
+
+    for i in range(len(bars)-2, len(bars)-10, -1):
+        b = bars[i]
+
+        if b["t"].timestamp() < swept["t"].timestamp() + 900:
+            continue
+
+        prev = bars[i-6:i]
+        a = bars[i-2]
+
+        if side == "BUY":
+            bos = b["c"] > max(x["h"] for x in prev)
+            fvg = b["l"] > a["h"]
+            if not (bos and fvg):
+                continue
+            lo, hi = a["h"], b["l"]
+
+        else:
+            bos = b["c"] < min(x["l"] for x in prev)
+            fvg = b["h"] < a["l"]
+            if not (bos and fvg):
+                continue
+            lo, hi = b["h"], a["l"]
+
+        after = bars[i+1:-1]
+
+        if side == "BUY":
+            if any(x["l"] <= lo for x in after):
+                continue
+            if last["l"] <= hi and last["l"] >= lo:
+                if last["c"] > hi and last["c"] > last["o"]:
+                    return True
+
+        else:
+            if any(x["h"] >= hi for x in after):
+                continue
+            if last["h"] >= lo and last["h"] <= hi:
+                if last["c"] < lo and last["c"] < last["o"]:
+                    return True
+
+    return False
+
+def main():
+    if NOW.weekday() >= 5:
+        print("Weekend: no signal")
+        return
+
+    if not 7 <= NOW.hour < 20:
+        print("Outside trading hours")
+        return
+
     h4 = candles("4h", 240)
     h1 = candles("1h", 60)
     m15 = candles("15min", 15)
     m5 = candles("5min", 5)
 
-    direction = trend(h4)
+    side = trend(h4)
 
-    if direction == "WAIT" or direction != trend(h1):
+    if not side or side != trend(h1):
+        print("H4/H1 trend mismatch")
         return
 
-    a = atr(m15)
-    if a <= 0:
+    swept = sweep(m15, side)
+
+    if not swept:
+        print("No liquidity sweep")
         return
 
-    setup = m15[-1]
-    zone = m15[-21:-1]
-    low = min(x["l"] for x in zone)
-    high = max(x["h"] for x in zone)
-
-    last = m5[-1]
-    previous = m5[-7:-1]
-    entry = last["c"]
-
-    if last["t"] <= setup["t"]:
+    if not setup(m5, side, swept):
+        print("No BOS + FVG retest")
         return
 
-    if direction == "BUY":
-        sweep = setup["l"] < low and setup["c"] > low
-        bos = entry > max(x["h"] for x in previous)
-        if not (sweep and bos):
-            return
+    entry = round(m5[-1]["c"], 2)
+    volatility = atr(m15)
 
-        sl = math.floor(
-            (min(setup["l"], last["l"]) - a * 0.2) * 100
-        ) / 100
-
-        entry = round(entry, 2)
-        distance = entry - sl
-        target = round(entry + RR * distance, 2)
-
-        resistance = [
-            x["h"] for x in h1[-80:]
-            if x["h"] > entry
-        ]
-        if resistance and min(resistance) < target:
-            return
-
+    if side == "BUY":
+        sl = round(swept["l"] - volatility * 0.2, 2)
     else:
-        sweep = setup["h"] > high and setup["c"] < high
-        bos = entry < min(x["l"] for x in previous)
-        if not (sweep and bos):
-            return
+        sl = round(swept["h"] + volatility * 0.2, 2)
 
-        sl = math.ceil(
-            (max(setup["h"], last["h"]) + a * 0.2) * 100
-        ) / 100
+    distance = abs(entry - sl)
 
-        entry = round(entry, 2)
-        distance = sl - entry
-        target = round(entry - RR * distance, 2)
-
-        support = [
-            x["l"] for x in h1[-80:]
-            if x["l"] < entry
-        ]
-        if support and max(support) > target:
-            return
-
-    if distance <= 0:
+    if distance < volatility * 0.5 or distance > volatility * 3:
+        print("Stop distance rejected")
         return
 
-    if distance < a * 0.5 or distance > a * 3:
+    if side == "BUY" and sl >= entry:
         return
+
+    if side == "SELL" and sl <= entry:
+        return
+
+    if side == "BUY":
+        tp = round(entry + distance * RR, 2)
+    else:
+        tp = round(entry - distance * RR, 2)
 
     risk_money = BALANCE * RISK
     lot = math.floor(
@@ -185,33 +223,35 @@ def analyze():
     ) / 100
 
     if lot < 0.01:
+        print("Minimum lot exceeds risk")
         return
 
-    loss = lot * CONTRACT * distance
-    profit = loss * RR
-    icon = "🟢" if direction == "BUY" else "🔴"
+    actual_risk = lot * distance * CONTRACT
+    profit = actual_risk * RR
 
-    send(
-        f"⚡ GOLD XAU PRO\n\n"
-        f"{icon} XAUUSD {direction}\n\n"
+    signal_id = m5[-1]["t"].strftime("%Y%m%d%H%M") + side
+    emoji = "🟢" if side == "BUY" else "🔴"
+
+    message = (
+        "🏆 GOLD XAU PRO V2\n"
+        f"{emoji} XAUUSD {side}\n\n"
         f"ENTRY: {entry:.2f}\n"
         f"STOP LOSS: {sl:.2f}\n"
-        f"TAKE PROFIT: {target:.2f}\n\n"
-        f"R:R 1:3\n"
-        f"Лот: {lot:.2f}\n"
-        f"Риск: ${loss:.2f}\n"
-        f"Цель: ${profit:.2f}\n\n"
-        f"H4/H1: {direction}\n"
-        f"M15: Liquidity Sweep\n"
-        f"M5: BOS\n"
-        f"Свеча UTC: {last['t']}\n"
-        f"Источник: Twelve Data\n"
-        f"ДЕМО — проверь цену в MT5"
+        f"TAKE PROFIT: {tp:.2f}\n"
+        f"LOT: {lot:.2f}\n\n"
+        f"Risk: ${actual_risk:.2f}\n"
+        f"Target: ${profit:.2f}\n"
+        "R:R 1:3\n\n"
+        "H4/H1 Trend\n"
+        "M15 Liquidity Sweep\n"
+        "M5 BOS + FVG Retest\n\n"
+        f"ID: {signal_id}\n"
+        "DEMO SIGNAL — Twelve Data\n"
+        "Check Vantage price and spread"
     )
 
-try:
-    analyze()
-    print("Analysis completed")
-except Exception:
-    print("Data unavailable or outdated")
-    raise SystemExit(1)
+    send(message)
+    print("Signal sent:", signal_id)
+
+if __name__ == "__main__":
+    main()
