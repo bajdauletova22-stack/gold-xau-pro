@@ -13,8 +13,9 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Run Telegram Bot
+      - name: Run Gold Bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         run: python bot.py
