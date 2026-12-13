@@ -1,8 +1,10 @@
+
 import os
 import json
 import math
 import urllib.request
 import urllib.parse
+from pathlib import Path
 from datetime import datetime, timezone
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -11,24 +13,25 @@ API_KEY = os.environ["TWELVE_DATA_API_KEY"]
 
 BALANCE = 2000
 RISK = 0.03
-RR = 3
 CONTRACT = 100
-
 NOW = datetime.now(timezone.utc)
+STATE = Path("signal_state.json")
+
 
 def send(text):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
-    data = json.dumps({
-        "chat_id": CHAT_ID,
-        "text": text
-    }).encode()
     req = urllib.request.Request(
-        url, data=data,
+        url,
+        data=json.dumps({
+            "chat_id": CHAT_ID,
+            "text": text
+        }).encode(),
         headers={"Content-Type": "application/json"}
     )
     with urllib.request.urlopen(req, timeout=30) as r:
         if not json.load(r).get("ok"):
             raise RuntimeError("Telegram error")
+
 
 def candles(interval, minutes):
     params = urllib.parse.urlencode({
@@ -38,6 +41,7 @@ def candles(interval, minutes):
         "timezone": "UTC",
         "apikey": API_KEY
     })
+
     url = "https://api.twelvedata.com/time_series?" + params
 
     with urllib.request.urlopen(url, timeout=30) as r:
@@ -47,10 +51,11 @@ def candles(interval, minutes):
         raise RuntimeError("Market data unavailable")
 
     result = []
+
     for v in reversed(data["values"]):
-        t = datetime.fromisoformat(
-            v["datetime"]
-        ).replace(tzinfo=timezone.utc)
+        t = datetime.fromisoformat(v["datetime"])
+        if t.tzinfo is None:
+            t = t.replace(tzinfo=timezone.utc)
 
         age = (NOW - t).total_seconds()
 
@@ -67,60 +72,158 @@ def candles(interval, minutes):
         raise RuntimeError("Not enough candles")
 
     age = (NOW - result[-1]["t"]).total_seconds()
+
     if age > minutes * 120 + 180:
         raise RuntimeError("Stale market data")
 
     return result
 
+
 def ema(values, period):
     e = values[0]
     k = 2 / (period + 1)
+
     for v in values[1:]:
         e = v * k + e * (1 - k)
+
     return e
+
+
+def rsi(bars, period=14):
+    c = [b["c"] for b in bars]
+    changes = [b-a for a, b in zip(c, c[1:])]
+
+    gain = sum(max(x, 0) for x in changes[:period]) / period
+    loss = sum(max(-x, 0) for x in changes[:period]) / period
+
+    for x in changes[period:]:
+        gain = (gain * (period-1) + max(x, 0)) / period
+        loss = (loss * (period-1) + max(-x, 0)) / period
+
+    if gain == 0 and loss == 0:
+        return 50
+
+    if loss == 0:
+        return 100
+
+    return 100 - 100 / (1 + gain / loss)
+
 
 def atr(bars, period=14):
     tr = []
+
     for i in range(1, len(bars)):
         b = bars[i]
         p = bars[i-1]["c"]
+
         tr.append(max(
             b["h"] - b["l"],
             abs(b["h"] - p),
             abs(b["l"] - p)
         ))
+
     return sum(tr[-period:]) / period
+
 
 def trend(bars):
     c = [b["c"] for b in bars]
     fast = ema(c, 20)
     slow = ema(c, 50)
+
     if c[-1] > fast > slow:
         return "BUY"
+
     if c[-1] < fast < slow:
         return "SELL"
+
     return None
+
 
 def sweep(bars, side):
     for i in range(len(bars)-1, len(bars)-5, -1):
         b = bars[i]
         prev = bars[i-10:i]
+
         low = min(x["l"] for x in prev)
         high = max(x["h"] for x in prev)
 
         if side == "BUY":
             if b["l"] < low and b["c"] > low:
                 return b
-
-        if side == "SELL":
+        else:
             if b["h"] > high and b["c"] < high:
                 return b
 
     return None
 
-def setup(bars, side, swept):
-    last = bars[-1]
 
+def pivots(bars):
+    highs = []
+    lows = []
+
+    for i in range(2, len(bars)-2):
+        b = bars[i]
+        neighbors = bars[i-2:i] + bars[i+1:i+3]
+
+        if all(b["h"] > x["h"] for x in neighbors):
+            highs.append(b["h"])
+
+        if all(b["l"] < x["l"] for x in neighbors):
+            lows.append(b["l"])
+
+    return highs, lows
+
+
+def choch(bars, side):
+    for i in range(len(bars)-8, len(bars)):
+        highs, lows = pivots(bars[max(0, i-40):i])
+
+        if len(highs) < 2 or len(lows) < 2:
+            continue
+
+        b = bars[i]
+        p = bars[i-1]
+
+        if side == "BUY":
+            bearish = highs[-1] < highs[-2] and lows[-1] < lows[-2]
+
+            if bearish and p["c"] <= highs[-1] < b["c"]:
+                return True
+
+        else:
+            bullish = highs[-1] > highs[-2] and lows[-1] > lows[-2]
+
+            if bullish and p["c"] >= lows[-1] > b["c"]:
+                return True
+
+    return False
+
+
+def retest(bars, i, side, lo, hi):
+    last = bars[-1]
+    after = bars[i+1:-1]
+
+    if side == "BUY":
+        if any(x["l"] <= lo for x in after):
+            return False
+
+        return (
+            lo <= last["l"] <= hi
+            and last["c"] > hi
+            and last["c"] > last["o"]
+        )
+
+    if any(x["h"] >= hi for x in after):
+        return False
+
+    return (
+        lo <= last["h"] <= hi
+        and last["c"] < lo
+        and last["c"] < last["o"]
+    )
+
+
+def setup(bars, side, swept):
     for i in range(len(bars)-2, len(bars)-10, -1):
         b = bars[i]
 
@@ -133,34 +236,39 @@ def setup(bars, side, swept):
         if side == "BUY":
             bos = b["c"] > max(x["h"] for x in prev)
             fvg = b["l"] > a["h"]
-            if not (bos and fvg):
-                continue
             lo, hi = a["h"], b["l"]
-
         else:
             bos = b["c"] < min(x["l"] for x in prev)
             fvg = b["h"] < a["l"]
-            if not (bos and fvg):
-                continue
             lo, hi = b["h"], a["l"]
 
-        after = bars[i+1:-1]
+        if not bos:
+            continue
 
-        if side == "BUY":
-            if any(x["l"] <= lo for x in after):
-                continue
-            if last["l"] <= hi and last["l"] >= lo:
-                if last["c"] > hi and last["c"] > last["o"]:
-                    return True
+        fvg_ok = fvg and retest(bars, i, side, lo, hi)
+        ob_ok = False
 
-        else:
-            if any(x["h"] >= hi for x in after):
-                continue
-            if last["h"] >= lo and last["h"] <= hi:
-                if last["c"] < lo and last["c"] < last["o"]:
-                    return True
+        for ob in reversed(prev):
+            opposite = (
+                ob["c"] < ob["o"] if side == "BUY"
+                else ob["c"] > ob["o"]
+            )
 
-    return False
+            if opposite:
+                ob_ok = retest(
+                    bars, i, side, ob["l"], ob["h"]
+                )
+                break
+
+        if fvg_ok or ob_ok:
+            return {
+                "fvg": fvg_ok,
+                "ob": ob_ok,
+                "time": b["t"]
+            }
+
+    return None
+
 
 def main():
     if NOW.weekday() >= 5:
@@ -188,70 +296,132 @@ def main():
         print("No liquidity sweep")
         return
 
-    if not setup(m5, side, swept):
-        print("No BOS + FVG retest")
+    s = setup(m5, side, swept)
+
+    if not s:
+        print("No BOS + FVG/OB retest")
+        return
+
+    r15 = rsi(m15)
+    r5 = rsi(m5)
+
+    if side == "BUY":
+        rsi_ok = 50 <= r15 <= 70 and 50 <= r5 <= 75
+    else:
+        rsi_ok = 30 <= r15 <= 50 and 25 <= r5 <= 50
+
+    if not rsi_ok:
+        print("RSI filter rejected")
+        return
+
+    ch = choch(m15, side) or choch(m5, side)
+
+    score = 4 + int(ch) + int(s["fvg"]) + int(s["ob"])
+
+    if score < 6:
+        print("Setup score too low")
         return
 
     entry = round(m5[-1]["c"], 2)
     volatility = atr(m15)
 
+    if volatility <= 0:
+        return
+
     if side == "BUY":
         sl = round(swept["l"] - volatility * 0.2, 2)
+        direction = 1
     else:
         sl = round(swept["h"] + volatility * 0.2, 2)
+        direction = -1
 
     distance = abs(entry - sl)
 
-    if distance < volatility * 0.5 or distance > volatility * 3:
+    if direction * (entry - sl) <= 0:
+        return
+
+    if not volatility * 0.5 <= distance <= volatility * 3:
         print("Stop distance rejected")
         return
 
-    if side == "BUY" and sl >= entry:
-        return
-
-    if side == "SELL" and sl <= entry:
-        return
-
-    if side == "BUY":
-        tp = round(entry + distance * RR, 2)
-    else:
-        tp = round(entry - distance * RR, 2)
-
-    risk_money = BALANCE * RISK
-    lot = math.floor(
-        risk_money / (distance * CONTRACT) * 100
-    ) / 100
-
-    if lot < 0.01:
-        print("Minimum lot exceeds risk")
-        return
-
-    actual_risk = lot * distance * CONTRACT
-    profit = actual_risk * RR
-
-    signal_id = m5[-1]["t"].strftime("%Y%m%d%H%M") + side
-    emoji = "🟢" if side == "BUY" else "🔴"
-
-    message = (
-        "🏆 GOLD XAU PRO V2\n"
-        f"{emoji} XAUUSD {side}\n\n"
-        f"ENTRY: {entry:.2f}\n"
-        f"STOP LOSS: {sl:.2f}\n"
-        f"TAKE PROFIT: {tp:.2f}\n"
-        f"LOT: {lot:.2f}\n\n"
-        f"Risk: ${actual_risk:.2f}\n"
-        f"Target: ${profit:.2f}\n"
-        "R:R 1:3\n\n"
-        "H4/H1 Trend\n"
-        "M15 Liquidity Sweep\n"
-        "M5 BOS + FVG Retest\n\n"
-        f"ID: {signal_id}\n"
-        "DEMO SIGNAL — Twelve Data\n"
-        "Check Vantage price and spread"
+    units = math.floor(
+        BALANCE * RISK / (distance * CONTRACT) * 100
     )
 
-    send(message)
+    # Five equal positions, minimum 0.01 lot each.
+    units_per_tp = units // 5
+
+    if units_per_tp < 1:
+        print("Not enough volume for five targets")
+        return
+
+    part = units_per_tp / 100
+    lot = part * 5
+
+    actual_risk = lot * distance * CONTRACT
+
+    signal_id = (
+        swept["t"].strftime("%Y%m%d%H%M") + side
+    )
+
+    seen = []
+
+    if STATE.exists():
+        seen = json.loads(STATE.read_text())
+
+    if signal_id in seen:
+        print("Duplicate signal blocked")
+        return
+
+    targets = [
+        round(entry + direction * distance * n, 2)
+        for n in range(1, 6)
+    ]
+
+    emoji = "🟢" if side == "BUY" else "🔴"
+
+    lines = [
+        "🏆 GOLD XAU PRO V3",
+        f"{emoji} XAUUSD {side}",
+        "",
+        f"ENTRY: {entry:.2f}",
+        f"STOP LOSS: {sl:.2f}",
+        ""
+    ]
+
+    for n, tp in enumerate(targets, 1):
+        lines.append(
+            f"TP{n}: {tp:.2f} | {part:.2f} lot"
+        )
+
+    lines += [
+        "",
+        f"TOTAL LOT: {lot:.2f}",
+        f"RISK: ${actual_risk:.2f}",
+        f"ALL TP TARGET: ${actual_risk*3:.2f}",
+        "Weighted RR: 1:3",
+        "",
+        f"RSI M15: {r15:.1f}",
+        f"RSI M5: {r5:.1f}",
+        f"CHOCH: {'YES' if ch else 'NO'}",
+        f"FVG: {'YES' if s['fvg'] else 'NO'}",
+        f"ORDER BLOCK: {'YES' if s['ob'] else 'NO'}",
+        f"SETUP SCORE: {score}/7",
+        "H4/H1 Trend + Sweep + BOS",
+        "",
+        "After TP1: consider breakeven",
+        f"ID: {signal_id}",
+        "DEMO SIGNAL - Twelve Data",
+        "Check Vantage price and spread"
+    ]
+
+    send("\n".join(lines))
+
+    seen.append(signal_id)
+    STATE.write_text(json.dumps(seen[-500:]))
+
     print("Signal sent:", signal_id)
+
 
 if __name__ == "__main__":
     main()
