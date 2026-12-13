@@ -1,13 +1,20 @@
-name: GOLD XAU PRO
+
+name: GOLD XAU PRO V3
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
 
+concurrency:
+  group: gold-xau-pro
+  cancel-in-progress: false
 
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+
     steps:
       - uses: actions/checkout@v5
 
@@ -15,9 +22,27 @@ jobs:
         with:
           python-version: '3.11'
 
+      - name: Restore Signal History
+        uses: actions/cache/restore@v4
+        with:
+          path: signal_state.json
+          key: gold-state-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            gold-state-
+
+      - name: Check Python Code
+        run: python -m py_compile bot.py
+
       - name: Run Gold Bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           TWELVE_DATA_API_KEY: ${{ secrets.TWELVE_DATA_API_KEY }}
         run: python bot.py
+
+      - name: Save Signal History
+        if: success() && hashFiles('signal_state.json') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: signal_state.json
+          key: gold-state-${{ github.run_id }}-${{ github.run_attempt }}
