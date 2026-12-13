@@ -275,9 +275,7 @@ def main():
         print("Weekend: no signal")
         return
 
-    if not 7 <= NOW.hour < 20:
-        print("Outside trading hours")
-        return
+
 
     h4 = candles("4h", 240)
     h1 = candles("1h", 60)
