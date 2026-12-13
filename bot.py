@@ -302,8 +302,15 @@ def setup(rows, side, swept):
     return None
 
 def main():
-    if NOW.weekday() >= 5:
-        print("Weekend: no signal")
+    from datetime import timedelta
+
+    broker = NOW + timedelta(hours=2)
+    minutes = broker.hour * 60 + broker.minute
+
+    close = 1437 if broker.weekday() == 4 else 1438
+
+    if broker.weekday() >= 5 or not 61 <= minutes < close:
+        print("Market closed: no signal")
         return
 
     m5 = candles("5min", 5)
