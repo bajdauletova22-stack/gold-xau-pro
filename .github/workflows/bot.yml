@@ -1,7 +1,9 @@
 
-name: GOLD XAU PRO V5
+name: GOLD XAU PRO V6
 
 on:
+  schedule:
+    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -14,6 +16,7 @@ concurrency:
 jobs:
   run-bot:
     runs-on: ubuntu-latest
+    timeout-minutes: 4
 
     steps:
       - uses: actions/checkout@v5
@@ -26,8 +29,9 @@ jobs:
         uses: actions/cache/restore@v5
         with:
           path: signal_state.json
-          key: gold-state-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          key: gold-state-v6-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
+            gold-state-v6-
             gold-state-v4-
             gold-state-
 
@@ -46,4 +50,4 @@ jobs:
         uses: actions/cache/save@v5
         with:
           path: signal_state.json
-          key: gold-state-v4-${{ github.run_id }}-${{ github.run_attempt }}
+          key: gold-state-v6-${{ github.run_id }}-${{ github.run_attempt }}
