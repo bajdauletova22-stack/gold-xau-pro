@@ -1,8 +1,9 @@
+
 import os, json, urllib.request, urllib.parse, math
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-VERSION='GOLD XAU PRO V9'
+VERSION='GOLD XAU PRO V9.1 DIAGNOSTIC'
 BALANCE=2000; CONTRACT=100; LOT=0.03; MAX_RISK=500; TARGET_PROFIT=1000
 MIN_SCORE=7; MIN_RR=1.5; API_LIMIT=800; COOLDOWN=1800; MAX_AGE=300
 STATE=Path('signal_state.json')
@@ -138,8 +139,10 @@ def main():
     broker=NOW+timedelta(hours=2); mins=broker.hour*60+broker.minute
     if broker.weekday()>=5 or not 61<=mins<(1437 if broker.weekday()==4 else 1438): log('Market closed (approximate schedule)'); return
     m5,m15,h1,h4=[candles(i,n) for i,n in [('5min',5),('15min',15),('1h',60),('4h',240)]]
+    log(f'Market data OK | XAUUSD close M5: {m5[-1]["c"]:.2f} | age: {TS-m5[-1]["t"]-300:.0f}s')
+    log(f'H4: {trend(h4)} | H1: {trend(h1)}')
     reconcile(m5)
-    if state['active']: log('Active model signal: new entries blocked'); return
+    if state['active']: log(f'Active model signal: new entries blocked | count={len(state["active"])} | uncertain={any(x.get("uncertain") for x in state["active"])}'); return
     if TS-state.get('last_signal_ts',0)<COOLDOWN: log('Cooldown'); return
     if not 0<=TS-m5[-1]['t']-300<=MAX_AGE: log('Stale signal'); return
     entry=round(m5[-1]['c'],2); side=trend(h4)
@@ -148,25 +151,35 @@ def main():
     eo=entry>e if buy else entry<e; ro=r1>50 if buy else r1<50; r15o=45<=r15<=75 if buy else 25<=r15<=55; r5o=45<=r5<=80 if buy else 20<=r5<=55; st=k5>d5 and k15>d15 if buy else k5<d5 and k15<d15
     mo=50<=r15<=75 and 55<=r5<=70 if buy else 25<=r15<=50 and 30<=r5<=45
     ch=choch(m15,side) or choch(m5,side); sw=sweep(m15,side); a=atr(m15)
-    if a<=0: return
+    log(f'EMA200={e:.2f} | RSI H1/M15/M5={r1:.1f}/{r15:.1f}/{r5:.1f}')
+    log(f'STOCH M5={k5:.1f}/{d5:.1f} | M15={k15:.1f}/{d15:.1f} | ATR M15={a:.2f}')
+    log(f'Filters EMA={eo} RSI H1={ro} RSI M15={r15o} RSI M5={r5o} STOCH={st} Momentum RSI={mo} Sweep={bool(sw)} CHOCH={ch}')
+    if a<=0: log('Rejected: invalid ATR'); return
     candidates=[('LIQUIDITY SWEEP',setup(m5,side,sw) if sw else None),('TREND CONTINUATION',setup(m5,side) if eo and ro and r15o else None),('MOMENTUM BREAKOUT',momentum(m5,side,eo and ro and mo))]
     targets=smart_targets(entry,side,m5,m15,h1,h4); valid=[]
+    log(f'Targets found: {len(targets)}')
+    for i,(tp,label,strength) in enumerate(targets,1): log(f'TP{i}: {tp:.2f} | {label} | strength={strength} | profit=${abs(tp-entry)*LOT*CONTRACT:.2f}')
     for mode,r in candidates:
-        if not r: continue
+        if not r: log(f'{mode}: no setup'); continue
         mom=mode=='MOMENTUM BREAKOUT'; score=2+sum([eo,ro,r15o,r5o,st,ch,r['fvg'],True if mom else r['ob']]); log(f'{mode}: {score}/10')
-        if score<MIN_SCORE: continue
+        if score<MIN_SCORE: log(f'Rejected {mode}: score {score} < {MIN_SCORE}'); continue
         sid=datetime.fromtimestamp(m5[r['i']]['t'],timezone.utc).strftime('%Y%m%d%H%M')+side
         sweepid=datetime.fromtimestamp(sw['t'],timezone.utc).strftime('%Y%m%d%H%M')+side if mode=='LIQUIDITY SWEEP' else None
-        if sid in state['signals'] or sweepid in state['signals']: continue
+        if sid in state['signals'] or sweepid in state['signals']: log(f'Rejected {mode}: duplicate BOS/sweep {sid} / {sweepid}'); continue
         w=[sw] if mode=='LIQUIDITY SWEEP' else m5[-3:] if mom else m5[max(0,r['i']-6):]
         sl=round(min(x['l'] for x in w)-.5*a,2) if buy else round(max(x['h'] for x in w)+.5*a,2); dist=(entry-sl) if buy else (sl-entry)
-        if not (1 if mom else 1.5)*a<=dist<=(3.5 if mom else 4)*a: continue
+        low=(1 if mom else 1.5)*a; high=(3.5 if mom else 4)*a
+        log(f'{mode}: SL={sl:.2f} | distance={dist:.2f} | allowed={low:.2f}..{high:.2f}')
+        if not low<=dist<=high: log(f'Rejected {mode}: stop distance outside ATR range'); continue
         risk=round(len(targets)*LOT*CONTRACT*dist,2); profit=sum(abs(x[0]-entry)*LOT*CONTRACT for x in targets)
-        if not risk or risk>MAX_RISK or profit/risk<MIN_RR: log('Rejected: risk/RR/targets'); continue
+        log(f'{mode}: risk=${risk:.2f} | profit=${profit:.2f} | RR={profit/risk if risk else 0:.2f}')
+        if not risk: log(f'Rejected {mode}: no targets or zero risk'); continue
+        if risk>MAX_RISK: log(f'Rejected {mode}: risk exceeds ${MAX_RISK}'); continue
+        if profit/risk<MIN_RR: log(f'Rejected {mode}: RR below {MIN_RR}'); continue
         valid.append((score,profit/risk,mode,r,sid,sweepid,sl,risk,profit))
     if not valid: log('No valid setup'); return
     score,rr,mode,r,sid,sweepid,sl,risk,profit=max(valid,key=lambda x:(x[0],x[1])); local=NOW+timedelta(hours=5)
-    lines=[VERSION,'SMART TARGETS PRO',f'{side} XAUUSD',f'ENTRY: {entry:.2f}',f'SL: {sl:.2f}',f'STRATEGY: {mode}']
+    lines=[VERSION,'SMART TARGETS PRO | DIAGNOSTIC',f'{side} XAUUSD',f'ENTRY: {entry:.2f}',f'SL: {sl:.2f}',f'STRATEGY: {mode}']
     for i,(tp,label,strength) in enumerate(targets,1): lines.append(f'TP{i}: {tp:.2f} | {LOT:.2f} lot | ${abs(tp-entry)*LOT*CONTRACT:.2f} | {label} (score {strength})')
     lines += [f'TOTAL LOT: {len(targets)*LOT:.2f}',f'RISK: ${risk:.2f} ({risk/BALANCE*100:.2f}%)',f'ALL TP TARGET: ${profit:.2f}',f'Weighted RR: 1:{rr:.2f}',f'Profit goal $1000: {"YES" if profit>=TARGET_PROFIT else "NO"}',f'H4/H1: {side}',f'EMA200: {e:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'LIQUIDITY SWEEP: {bool(sw)}',f'BOS: YES | CHOCH: {ch}',f'FVG: {r["fvg"]} | ORDER BLOCK: {r["ob"]}',f'SETUP SCORE: {score}/10','RETEST: NOT REQUIRED' if mode=='MOMENTUM BREAKOUT' else 'RETEST: YES','MOVE SL TO BE AFTER TP1 manually',local.strftime('%d.%m.%Y %H:%M')+' Астана',f'ID: {sid}','DEMO SIGNAL - Twelve Data','Check Vantage price and spread']
     # Reserve before sending: avoids duplicate on ambiguous Telegram timeout.
