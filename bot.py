@@ -6,17 +6,23 @@ import urllib.parse
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-# GOLD XAU PRO V6
+# ==========================================
+# GOLD XAU PRO V7
 # AGGRESSIVE INTRADAY
+# ==========================================
+
+VERSION = "GOLD XAU PRO V7"
 
 BALANCE = 2000
 CONTRACT = 100
 FIXED_LOT = 0.03
 MAX_RISK = 500
+
 RR = [0.5, 1.0, 2.0, 3.0, 3.5]
 
 MIN_SCORE = 7
 API_LIMIT = 800
+SWEEP_LOOKBACK = 8
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
 CHAT_ID = os.environ["TELEGRAM_CHAT_ID"]
@@ -43,12 +49,21 @@ if state.get("day") != day:
 
 report = []
 
+
+# ==========================================
+# STATE / TELEGRAM
+# ==========================================
+
 def save():
-    STATE.write_text(json.dumps(state))
+    temp = STATE.with_suffix(".tmp")
+    temp.write_text(json.dumps(state))
+    temp.replace(STATE)
+
 
 def log(message):
     print(message)
     report.append(str(message))
+
 
 def send(message):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
@@ -70,6 +85,7 @@ def send(message):
     if not result.get("ok"):
         raise RuntimeError("Telegram error")
 
+
 def heartbeat():
     hour = NOW.strftime("%Y-%m-%d-%H")
 
@@ -79,7 +95,7 @@ def heartbeat():
     local = NOW + timedelta(hours=5)
 
     lines = [
-        "GOLD XAU PRO V6",
+        VERSION,
         "🟢 Проверка работы бота",
         "",
         local.strftime("%d.%m.%Y %H:%M") + " Астана",
@@ -95,6 +111,11 @@ def heartbeat():
     state["heartbeat"] = hour
     save()
 
+
+# ==========================================
+# MARKET DATA
+# ==========================================
+
 def candles(interval, minutes):
     seconds = minutes * 60
     bucket = int(NOW.timestamp()) // seconds
@@ -103,6 +124,7 @@ def candles(interval, minutes):
 
     if cached.get("bucket") == bucket:
         rows = cached["rows"]
+
     else:
         if state.get("requests", 0) >= API_LIMIT:
             raise RuntimeError("Daily API limit reached")
@@ -162,6 +184,11 @@ def candles(interval, minutes):
 
     return rows
 
+
+# ==========================================
+# INDICATORS
+# ==========================================
+
 def ema(values, period):
     result = sum(values[:period]) / period
     k = 2 / (period + 1)
@@ -171,9 +198,13 @@ def ema(values, period):
 
     return result
 
+
 def rsi(rows, period=14):
     c = [x["c"] for x in rows]
-    changes = [b-a for a, b in zip(c, c[1:])]
+
+    changes = [
+        b - a for a, b in zip(c, c[1:])
+    ]
 
     gains = [max(x, 0) for x in changes]
     losses = [max(-x, 0) for x in changes]
@@ -181,14 +212,18 @@ def rsi(rows, period=14):
     g = sum(gains[:period]) / period
     l = sum(losses[:period]) / period
 
-    for a, b in zip(gains[period:], losses[period:]):
-        g = (g * (period-1) + a) / period
-        l = (l * (period-1) + b) / period
+    for a, b in zip(
+        gains[period:],
+        losses[period:]
+    ):
+        g = (g * (period - 1) + a) / period
+        l = (l * (period - 1) + b) / period
 
     if l == 0:
         return 100 if g else 50
 
-    return 100 - 100 / (1 + g/l)
+    return 100 - 100 / (1 + g / l)
+
 
 def atr(rows, period=14):
     tr = []
@@ -202,6 +237,7 @@ def atr(rows, period=14):
 
     return sum(tr[-period:]) / period
 
+
 def stochastic(rows):
     raw = []
 
@@ -212,18 +248,23 @@ def stochastic(rows):
         lo = min(x["l"] for x in window)
 
         raw.append(
-            100 * (rows[i]["c"]-lo)/(hi-lo)
+            100 * (rows[i]["c"] - lo) / (hi - lo)
             if hi > lo else 50
         )
 
     k = [
-        sum(raw[i-2:i+1])/3
+        sum(raw[i-2:i+1]) / 3
         for i in range(2, len(raw))
     ]
 
-    d = sum(k[-3:])/3
+    d = sum(k[-3:]) / 3
 
     return k[-1], d
+
+
+# ==========================================
+# TREND H4 / H1
+# ==========================================
 
 def trend(rows):
     c = [x["c"] for x in rows]
@@ -239,8 +280,17 @@ def trend(rows):
 
     return None
 
+
+# ==========================================
+# LIQUIDITY SWEEP
+# ==========================================
+
 def sweep(rows, side):
-    for i in range(len(rows)-1, len(rows)-5, -1):
+    for i in range(
+        len(rows) - 1,
+        len(rows) - SWEEP_LOOKBACK - 1,
+        -1
+    ):
         previous = rows[i-10:i]
         bar = rows[i]
 
@@ -250,34 +300,52 @@ def sweep(rows, side):
         if side == "BUY":
             if bar["l"] < low < bar["c"]:
                 return bar
+
         else:
             if bar["h"] > high > bar["c"]:
                 return bar
 
     return None
 
+
+# ==========================================
+# MARKET STRUCTURE / CHOCH
+# ==========================================
+
 def pivots(rows):
-    highs, lows = [], []
+    highs = []
+    lows = []
 
-    for i in range(2, len(rows)-2):
-        others = rows[i-2:i] + rows[i+1:i+3]
+    for i in range(2, len(rows) - 2):
+        others = (
+            rows[i-2:i] +
+            rows[i+1:i+3]
+        )
 
-        if all(rows[i]["h"] > x["h"] for x in others):
+        if all(
+            rows[i]["h"] > x["h"]
+            for x in others
+        ):
             highs.append(rows[i]["h"])
 
-        if all(rows[i]["l"] < x["l"] for x in others):
+        if all(
+            rows[i]["l"] < x["l"]
+            for x in others
+        ):
             lows.append(rows[i]["l"])
 
     return highs, lows
 
+
 def choch(rows, side):
-    for i in range(len(rows)-8, len(rows)):
+    for i in range(len(rows) - 8, len(rows)):
         highs, lows = pivots(rows[i-40:i])
 
         if len(highs) < 2 or len(lows) < 2:
             continue
 
-        a, b = rows[i-1], rows[i]
+        a = rows[i-1]
+        b = rows[i]
 
         if side == "BUY":
             if (
@@ -286,6 +354,7 @@ def choch(rows, side):
                 and a["c"] <= highs[-1] < b["c"]
             ):
                 return True
+
         else:
             if (
                 highs[-1] > highs[-2]
@@ -296,13 +365,21 @@ def choch(rows, side):
 
     return False
 
+
+# ==========================================
+# RETEST FVG / ORDER BLOCK
+# ==========================================
+
 def retest(rows, i, lo, hi, side):
     last = rows[-1]
 
     if lo >= hi:
         return False
 
-    touched = last["l"] <= hi and last["h"] >= lo
+    touched = (
+        last["l"] <= hi
+        and last["h"] >= lo
+    )
 
     if not touched:
         return False
@@ -322,12 +399,22 @@ def retest(rows, i, lo, hi, side):
         and all(x["h"] < hi for x in middle)
     )
 
-def setup(rows, side, swept):
-    for i in range(len(rows)-2, len(rows)-10, -1):
+
+# ==========================================
+# BOS / FVG / ORDER BLOCK
+# ==========================================
+
+def setup(rows, side, swept=None):
+    for i in range(
+        len(rows) - 2,
+        len(rows) - 10,
+        -1
+    ):
         b = rows[i]
 
-        if b["t"] < swept["t"] + 900:
-            continue
+        if swept is not None:
+            if b["t"] < swept["t"] + 900:
+                continue
 
         previous = rows[i-6:i]
 
@@ -335,52 +422,86 @@ def setup(rows, side, swept):
         ob = False
 
         if side == "BUY":
-            if b["c"] <= max(x["h"] for x in previous):
+
+            if b["c"] <= max(
+                x["h"] for x in previous
+            ):
                 continue
 
             lo = rows[i-2]["h"]
             hi = b["l"]
 
-            fvg = retest(rows, i, lo, hi, side)
+            fvg = retest(
+                rows, i, lo, hi, side
+            )
 
             for x in reversed(previous):
                 if x["c"] < x["o"]:
                     ob = retest(
-                        rows, i, x["l"], x["h"], side
+                        rows,
+                        i,
+                        x["l"],
+                        x["h"],
+                        side
                     )
                     break
 
         else:
-            if b["c"] >= min(x["l"] for x in previous):
+
+            if b["c"] >= min(
+                x["l"] for x in previous
+            ):
                 continue
 
             lo = b["h"]
             hi = rows[i-2]["l"]
 
-            fvg = retest(rows, i, lo, hi, side)
+            fvg = retest(
+                rows, i, lo, hi, side
+            )
 
             for x in reversed(previous):
                 if x["c"] > x["o"]:
                     ob = retest(
-                        rows, i, x["l"], x["h"], side
+                        rows,
+                        i,
+                        x["l"],
+                        x["h"],
+                        side
                     )
                     break
 
         if fvg or ob:
-            return fvg, ob
+            return {
+                "fvg": fvg,
+                "ob": ob,
+                "bos_time": b["t"],
+                "bos_index": i
+            }
 
     return None
+
 
 def mark(value):
     return "YES" if value else "NO"
 
+
+# ==========================================
+# MAIN ANALYSIS
+# ==========================================
+
 def main():
+
+    # Approximate broker trading schedule
     broker = NOW + timedelta(hours=2)
     minutes = broker.hour * 60 + broker.minute
 
     close = 1437 if broker.weekday() == 4 else 1438
 
-    if broker.weekday() >= 5 or not 61 <= minutes < close:
+    if (
+        broker.weekday() >= 5
+        or not 61 <= minutes < close
+    ):
         log("Рынок закрыт по расписанию")
         return
 
@@ -406,7 +527,13 @@ def main():
         log("Ожидание совпадения H4/H1")
         return
 
-    e200 = ema([x["c"] for x in m5], 200)
+    # ======================================
+    # INDICATOR FILTERS
+    # ======================================
+
+    e200 = ema(
+        [x["c"] for x in m5], 200
+    )
 
     r1 = rsi(h1)
     r15 = rsi(m15)
@@ -417,19 +544,27 @@ def main():
 
     if side == "BUY":
         ema_ok = entry > e200
+
         r1_ok = r1 > 50
         r15_ok = 45 <= r15 <= 75
         r5_ok = 45 <= r5 <= 80
 
-        stoch = k5 > d5 and k15 > d15
+        stoch = (
+            k5 > d5
+            and k15 > d15
+        )
 
     else:
         ema_ok = entry < e200
+
         r1_ok = r1 < 50
         r15_ok = 25 <= r15 <= 55
         r5_ok = 20 <= r5 <= 55
 
-        stoch = k5 < d5 and k15 < d15
+        stoch = (
+            k5 < d5
+            and k15 < d15
+        )
 
     log(f"EMA200: {e200:.2f} {mark(ema_ok)}")
     log(f"RSI H1: {r1:.1f} {mark(r1_ok)}")
@@ -437,163 +572,344 @@ def main():
     log(f"RSI M5: {r5:.1f} {mark(r5_ok)}")
     log(f"STOCH: {mark(stoch)}")
 
+    # ======================================
+    # TWO ENTRY STRATEGIES
+    # ======================================
+
     swept = sweep(m15, side)
 
     log(f"Liquidity sweep: {mark(bool(swept))}")
 
-    if not swept:
-        log("Ожидание снятия ликвидности")
-        return
+    liquidity_side = (
+        "SSL — снизу"
+        if side == "BUY"
+        else "BSL — сверху"
+    )
 
-    result = setup(m5, side, swept)
+    log(f"Liquidity side: {liquidity_side}")
 
-    if not result:
+    sweep_result = None
+    trend_result = None
+
+    if swept:
+        sweep_result = setup(
+            m5, side, swept
+        )
+
+    continuation_ok = (
+        ema_ok
+        and r1_ok
+        and r15_ok
+    )
+
+    if continuation_ok:
+        trend_result = setup(
+            m5, side, None
+        )
+
+    log(
+        "Sweep setup: "
+        + mark(bool(sweep_result))
+    )
+
+    log(
+        "Trend continuation: "
+        + mark(bool(trend_result))
+    )
+
+    candidates = []
+
+    if sweep_result:
+        candidates.append((
+            "LIQUIDITY SWEEP",
+            sweep_result
+        ))
+
+    if trend_result:
+        candidates.append((
+            "TREND CONTINUATION",
+            trend_result
+        ))
+
+    if not candidates:
         log("BOS/Retest: NO")
-        log("Ожидание BOS и ретеста")
+        log("Ожидание BOS и ретеста FVG/OB")
         return
 
-    fvg, ob = result
+    # ======================================
+    # CHOCH / SCORE
+    # ======================================
 
-    ch = choch(m15, side) or choch(m5, side)
-
-    score = 2 + sum([
-        ema_ok,
-        r1_ok,
-        r15_ok,
-        r5_ok,
-        stoch,
-        ch,
-        fvg,
-        ob
-    ])
-
-    log("BOS/Retest: YES")
-    log(f"CHOCH: {mark(ch)}")
-    log(f"FVG: {mark(fvg)}")
-    log(f"ORDER BLOCK: {mark(ob)}")
-    log(f"SCORE: {score}/10")
-
-    if score < MIN_SCORE:
-        log("Недостаточная оценка сигнала")
-        return
+    ch = (
+        choch(m15, side)
+        or choch(m5, side)
+    )
 
     a = atr(m15)
 
-    if side == "BUY":
-        sl = round(swept["l"] - 0.5*a, 2)
-        distance = entry - sl
-        direction = 1
-    else:
-        sl = round(swept["h"] + 0.5*a, 2)
-        distance = sl - entry
-        direction = -1
-
-    if distance <= 0 or not 1.5*a <= distance <= 4*a:
-        log("Invalid stop distance")
+    if a <= 0:
+        log("Invalid ATR")
         return
 
-    part = FIXED_LOT
-    lot = round(part * 5, 2)
+    for mode, result in candidates:
 
-    risk = lot * distance * CONTRACT
+        fvg = result["fvg"]
+        ob = result["ob"]
 
-    log(f"Risk: ${risk:.2f}")
+        score = 2 + sum([
+            ema_ok,
+            r1_ok,
+            r15_ok,
+            r5_ok,
+            stoch,
+            ch,
+            fvg,
+            ob
+        ])
 
-    if risk > MAX_RISK:
-        log("Risk exceeds $500")
-        return
+        log(f"Strategy: {mode}")
+        log("BOS/Retest: YES")
+        log(f"CHOCH: {mark(ch)}")
+        log(f"FVG: {mark(fvg)}")
+        log(f"ORDER BLOCK: {mark(ob)}")
+        log(f"SCORE: {score}/10")
 
-    targets = [
-        round(entry + direction * distance * r, 2)
-        for r in RR
-    ]
+        if score < MIN_SCORE:
+            log("Недостаточная оценка сигнала")
+            continue
 
-    profit = sum(
-        abs(tp-entry)*part*CONTRACT
-        for tp in targets
-    )
+        # ==================================
+        # STOP LOSS
+        # ==================================
 
-    signal_id = (
-        datetime.fromtimestamp(
-            swept["t"], timezone.utc
-        ).strftime("%Y%m%d%H%M") + side
-    )
+        if mode == "LIQUIDITY SWEEP":
+            stop_low = swept["l"]
+            stop_high = swept["h"]
 
-    if signal_id in state["signals"]:
-        log("Duplicate signal")
-        return
+        else:
+            start = max(
+                0, result["bos_index"] - 6
+            )
 
-    icon = "🟢" if side == "BUY" else "🔴"
+            structure = m5[start:]
 
-    lines = [
-        "🏆 GOLD XAU PRO V6",
-        "⚡ AGGRESSIVE INTRADAY",
-        "",
-        f"{icon} {side} XAUUSD",
-        f"🚀 ENTRY: {entry:.2f}",
-        f"SL: {sl:.2f}",
-        ""
-    ]
+            stop_low = min(
+                x["l"] for x in structure
+            )
 
-    for i, tp in enumerate(targets, 1):
-        p = abs(tp-entry)*part*CONTRACT
+            stop_high = max(
+                x["h"] for x in structure
+            )
 
-        lines.append(
-            f"TP{i}: {tp:.2f} | {part:.2f} lot | ${p:.2f}"
+        if side == "BUY":
+            sl = round(
+                stop_low - 0.5 * a, 2
+            )
+
+            distance = round(entry - sl, 2)
+            direction = 1
+
+        else:
+            sl = round(
+                stop_high + 0.5 * a, 2
+            )
+
+            distance = round(sl - entry, 2)
+            direction = -1
+
+        log(f"ATR M15: {a:.2f}")
+        log(f"SL distance: {distance:.2f}")
+
+        if (
+            distance <= 0
+            or not 1.5 * a <= distance <= 4 * a
+        ):
+            log("Invalid stop distance")
+            continue
+
+        # ==================================
+        # RISK MANAGEMENT
+        # ==================================
+
+        part = FIXED_LOT
+        lot = round(part * 5, 2)
+
+        risk = round(
+            lot * distance * CONTRACT, 2
         )
 
-    lines += [
-        "",
-        f"TOTAL LOT: {lot:.2f}",
-        f"RISK: ${risk:.2f}",
-        f"ALL TP TARGET: ${profit:.2f}",
-        f"Weighted RR: 1:{profit/risk:.2f}",
-        "",
-        f"H4/H1: {side}",
-        f"EMA200: {e200:.2f}",
-        f"RSI H1: {r1:.1f}",
-        f"RSI M15: {r15:.1f}",
-        f"RSI M5: {r5:.1f}",
-        f"STOCH M5: {k5:.1f}/{d5:.1f}",
-        f"STOCH M15: {k15:.1f}/{d15:.1f}",
-        "LIQUIDITY SWEEP: YES",
-        "BOS: YES",
-        f"CHOCH: {mark(ch)}",
-        f"FVG: {mark(fvg)}",
-        f"ORDER BLOCK: {mark(ob)}",
-        f"SETUP SCORE: {score}/10",
-        "",
-        "🛡 MOVE SL TO BE AFTER TP1",
-        f"ID: {signal_id}",
-        "DEMO SIGNAL - Twelve Data",
-        "Check Vantage price and spread"
-    ]
+        risk_percent = (
+            risk / BALANCE * 100
+        )
 
-    send("\n".join(lines))
+        log(f"Risk: ${risk:.2f}")
 
-    state["signals"].append(signal_id)
-    state["signals"] = state["signals"][-500:]
+        if risk > MAX_RISK:
+            log("Risk exceeds $500")
+            continue
 
-    save()
+        # ==================================
+        # TAKE PROFITS
+        # ==================================
 
-    log("Signal sent: " + signal_id)
+        targets = [
+            round(
+                entry + direction * distance * r,
+                2
+            )
+            for r in RR
+        ]
+
+        profit = sum(
+            abs(tp - entry) * part * CONTRACT
+            for tp in targets
+        )
+
+        # ==================================
+        # DUPLICATE PROTECTION
+        # ==================================
+
+        signal_id = (
+            datetime.fromtimestamp(
+                result["bos_time"],
+                timezone.utc
+            ).strftime("%Y%m%d%H%M")
+            + side
+        )
+
+        sweep_id = None
+
+        if mode == "LIQUIDITY SWEEP":
+            sweep_id = (
+                datetime.fromtimestamp(
+                    swept["t"],
+                    timezone.utc
+                ).strftime("%Y%m%d%H%M")
+                + side
+            )
+
+        if (
+            signal_id in state["signals"]
+            or (
+                sweep_id is not None
+                and sweep_id in state["signals"]
+            )
+        ):
+            log("Duplicate signal")
+            return
+
+        # ==================================
+        # TELEGRAM SIGNAL
+        # ==================================
+
+        icon = "🟢" if side == "BUY" else "🔴"
+
+        local = NOW + timedelta(hours=5)
+
+        lines = [
+            "🏆 " + VERSION,
+            "⚡ AGGRESSIVE INTRADAY",
+            "",
+            f"{icon} {side} XAUUSD",
+            f"🚀 ENTRY: {entry:.2f}",
+            f"SL: {sl:.2f}",
+            "",
+            f"STRATEGY: {mode}",
+            ""
+        ]
+
+        for i, tp in enumerate(targets, 1):
+
+            p = (
+                abs(tp - entry)
+                * part
+                * CONTRACT
+            )
+
+            lines.append(
+                f"TP{i}: {tp:.2f}"
+                f" | {part:.2f} lot"
+                f" | ${p:.2f}"
+            )
+
+        lines += [
+            "",
+            f"TOTAL LOT: {lot:.2f}",
+            f"RISK: ${risk:.2f}",
+            f"RISK %: {risk_percent:.1f}%",
+            f"ALL TP TARGET: ${profit:.2f}",
+            f"Weighted RR: 1:{profit/risk:.2f}",
+            "",
+            f"H4/H1: {side}",
+            f"EMA200: {e200:.2f}",
+            f"RSI H1: {r1:.1f}",
+            f"RSI M15: {r15:.1f}",
+            f"RSI M5: {r5:.1f}",
+            f"STOCH M5: {k5:.1f}/{d5:.1f}",
+            f"STOCH M15: {k15:.1f}/{d15:.1f}",
+            f"LIQUIDITY SWEEP: {mark(bool(swept))}",
+            "BOS: YES",
+            f"CHOCH: {mark(ch)}",
+            f"FVG: {mark(fvg)}",
+            f"ORDER BLOCK: {mark(ob)}",
+            f"SETUP SCORE: {score}/10",
+            "",
+            "🛡 MOVE SL TO BE AFTER TP1",
+            "Перенести SL вручную",
+            "",
+            local.strftime("%d.%m.%Y %H:%M")
+            + " Астана",
+            f"ID: {signal_id}",
+            "",
+            "DEMO SIGNAL - Twelve Data",
+            "Check Vantage price and spread"
+        ]
+
+        send("\n".join(lines))
+
+        state["signals"].append(signal_id)
+
+        if sweep_id and sweep_id != signal_id:
+            state["signals"].append(sweep_id)
+
+        state["signals"] = state["signals"][-500:]
+
+        save()
+
+        log("Signal sent: " + signal_id)
+
+        return
+
+    log("Нет сетапа, прошедшего все фильтры")
+
+
+# ==========================================
+# START / ERROR HANDLING
+# ==========================================
 
 if __name__ == "__main__":
+
     try:
         main()
         heartbeat()
 
     except Exception as exc:
+
         error = type(exc).__name__
+
         print("BOT ERROR:", error)
+
+        if isinstance(exc, RuntimeError):
+            print("DETAIL:", str(exc))
 
         hour = NOW.strftime("%Y-%m-%d-%H")
 
         if state.get("error_hour") != hour:
+
             try:
                 send(
-                    "⚠️ GOLD XAU PRO V6\n"
-                    "Ошибка анализа рынка\n"
+                    "⚠️ " + VERSION
+                    + "\nОшибка анализа рынка\n"
                     + error
                     + "\nПроверь GitHub Actions"
                 )
@@ -603,7 +919,9 @@ if __name__ == "__main__":
             except Exception:
                 print("Telegram notification failed")
 
-        raise RuntimeError("Bot execution failed") from None
+        raise RuntimeError(
+            "Bot execution failed"
+        ) from None
 
     finally:
         save()
