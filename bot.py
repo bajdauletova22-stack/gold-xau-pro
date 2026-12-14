@@ -1,21 +1,21 @@
 
 import os
 import json
-import math
 import urllib.request
 import urllib.parse
 from pathlib import Path
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 
-# GOLD XAU PRO V4
+# GOLD XAU PRO V6
+# AGGRESSIVE INTRADAY
 
 BALANCE = 2000
-RISK = 0.25
 CONTRACT = 100
-RR = [0.5, 1.0, 2.0, 3.0, 3.5]
 FIXED_LOT = 0.03
 MAX_RISK = 500
+RR = [0.5, 1.0, 2.0, 3.0, 3.5]
 
+MIN_SCORE = 7
 API_LIMIT = 800
 
 TOKEN = os.environ["TELEGRAM_BOT_TOKEN"]
@@ -28,7 +28,7 @@ STATE = Path("signal_state.json")
 try:
     state = json.loads(STATE.read_text())
     if not isinstance(state, dict):
-        state = {"signals": state}
+        state = {}
 except (OSError, ValueError):
     state = {}
 
@@ -36,31 +36,69 @@ state.setdefault("cache", {})
 state.setdefault("signals", [])
 
 day = NOW.strftime("%Y-%m-%d")
+
 if state.get("day") != day:
     state["day"] = day
     state["requests"] = 0
 
+report = []
+
 def save():
     STATE.write_text(json.dumps(state))
 
+def log(message):
+    print(message)
+    report.append(str(message))
+
 def send(message):
     url = f"https://api.telegram.org/bot{TOKEN}/sendMessage"
+
     data = json.dumps({
         "chat_id": CHAT_ID,
         "text": message
     }).encode()
+
     req = urllib.request.Request(
-        url, data=data,
+        url,
+        data=data,
         headers={"Content-Type": "application/json"}
     )
+
     with urllib.request.urlopen(req, timeout=30) as r:
         result = json.load(r)
+
     if not result.get("ok"):
         raise RuntimeError("Telegram error")
+
+def heartbeat():
+    hour = NOW.strftime("%Y-%m-%d-%H")
+
+    if state.get("heartbeat") == hour:
+        return
+
+    local = NOW + timedelta(hours=5)
+
+    lines = [
+        "GOLD XAU PRO V6",
+        "🟢 Проверка работы бота",
+        "",
+        local.strftime("%d.%m.%Y %H:%M") + " Астана",
+        "",
+        *report,
+        "",
+        f"API: {state.get('requests', 0)}/{API_LIMIT}",
+        "Режим: DEMO SIGNALS"
+    ]
+
+    send("\n".join(lines))
+
+    state["heartbeat"] = hour
+    save()
 
 def candles(interval, minutes):
     seconds = minutes * 60
     bucket = int(NOW.timestamp()) // seconds
+
     cached = state["cache"].get(interval, {})
 
     if cached.get("bucket") == bucket:
@@ -81,6 +119,7 @@ def candles(interval, minutes):
         save()
 
         url = "https://api.twelvedata.com/time_series?" + params
+
         with urllib.request.urlopen(url, timeout=30) as r:
             data = json.load(r)
 
@@ -88,12 +127,15 @@ def candles(interval, minutes):
             raise RuntimeError("Market data unavailable")
 
         rows = []
+
         for v in reversed(data["values"]):
             dt = datetime.fromisoformat(v["datetime"])
+
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=timezone.utc)
 
             ts = dt.timestamp()
+
             if NOW.timestamp() - ts >= seconds:
                 rows.append({
                     "t": ts,
@@ -110,24 +152,29 @@ def candles(interval, minutes):
             "bucket": bucket,
             "rows": rows
         }
+
         save()
 
     age = NOW.timestamp() - rows[-1]["t"]
+
     if age < seconds or age > seconds * 2 + 180:
-        raise RuntimeError("Stale market data")
+        raise RuntimeError("Stale market data: " + interval)
 
     return rows
 
 def ema(values, period):
     result = sum(values[:period]) / period
     k = 2 / (period + 1)
+
     for value in values[period:]:
         result = value * k + result * (1 - k)
+
     return result
 
 def rsi(rows, period=14):
     c = [x["c"] for x in rows]
     changes = [b-a for a, b in zip(c, c[1:])]
+
     gains = [max(x, 0) for x in changes]
     losses = [max(-x, 0) for x in changes]
 
@@ -140,24 +187,30 @@ def rsi(rows, period=14):
 
     if l == 0:
         return 100 if g else 50
+
     return 100 - 100 / (1 + g/l)
 
 def atr(rows, period=14):
     tr = []
+
     for a, b in zip(rows, rows[1:]):
         tr.append(max(
             b["h"] - b["l"],
             abs(b["h"] - a["c"]),
             abs(b["l"] - a["c"])
         ))
+
     return sum(tr[-period:]) / period
 
 def stochastic(rows):
     raw = []
+
     for i in range(13, len(rows)):
         window = rows[i-13:i+1]
+
         hi = max(x["h"] for x in window)
         lo = min(x["l"] for x in window)
+
         raw.append(
             100 * (rows[i]["c"]-lo)/(hi-lo)
             if hi > lo else 50
@@ -167,24 +220,30 @@ def stochastic(rows):
         sum(raw[i-2:i+1])/3
         for i in range(2, len(raw))
     ]
+
     d = sum(k[-3:])/3
+
     return k[-1], d
 
 def trend(rows):
     c = [x["c"] for x in rows]
+
     e20 = ema(c, 20)
     e50 = ema(c, 50)
 
     if c[-1] > e20 > e50:
         return "BUY"
+
     if c[-1] < e20 < e50:
         return "SELL"
+
     return None
 
 def sweep(rows, side):
     for i in range(len(rows)-1, len(rows)-5, -1):
         previous = rows[i-10:i]
         bar = rows[i]
+
         low = min(x["l"] for x in previous)
         high = max(x["h"] for x in previous)
 
@@ -194,6 +253,7 @@ def sweep(rows, side):
         else:
             if bar["h"] > high > bar["c"]:
                 return bar
+
     return None
 
 def pivots(rows):
@@ -220,14 +280,18 @@ def choch(rows, side):
         a, b = rows[i-1], rows[i]
 
         if side == "BUY":
-            if (highs[-1] < highs[-2]
+            if (
+                highs[-1] < highs[-2]
                 and lows[-1] < lows[-2]
-                and a["c"] <= highs[-1] < b["c"]):
+                and a["c"] <= highs[-1] < b["c"]
+            ):
                 return True
         else:
-            if (highs[-1] > highs[-2]
+            if (
+                highs[-1] > highs[-2]
                 and lows[-1] > lows[-2]
-                and a["c"] >= lows[-1] > b["c"]):
+                and a["c"] >= lows[-1] > b["c"]
+            ):
                 return True
 
     return False
@@ -239,6 +303,7 @@ def retest(rows, i, lo, hi, side):
         return False
 
     touched = last["l"] <= hi and last["h"] >= lo
+
     if not touched:
         return False
 
@@ -265,6 +330,7 @@ def setup(rows, side, swept):
             continue
 
         previous = rows[i-6:i]
+
         fvg = False
         ob = False
 
@@ -305,16 +371,17 @@ def setup(rows, side, swept):
 
     return None
 
-def main():
-    from datetime import timedelta
+def mark(value):
+    return "YES" if value else "NO"
 
+def main():
     broker = NOW + timedelta(hours=2)
     minutes = broker.hour * 60 + broker.minute
 
     close = 1437 if broker.weekday() == 4 else 1438
 
     if broker.weekday() >= 5 or not 61 <= minutes < close:
-        print("Market closed: no signal")
+        log("Рынок закрыт по расписанию")
         return
 
     m5 = candles("5min", 5)
@@ -322,16 +389,23 @@ def main():
     h1 = candles("1h", 60)
     h4 = candles("4h", 240)
 
-    print("Market data OK")
-    print("API requests:", state["requests"])
-
-    side = trend(h4)
-
-    if not side or trend(h1) != side:
-        print("Trend mismatch")
-        return
+    log("Market data OK")
 
     entry = round(m5[-1]["c"], 2)
+
+    t4 = trend(h4)
+    t1 = trend(h1)
+
+    log(f"XAUUSD: {entry:.2f}")
+    log(f"H4: {t4 or 'FLAT'}")
+    log(f"H1: {t1 or 'FLAT'}")
+
+    side = t4
+
+    if not side or t1 != side:
+        log("Ожидание совпадения H4/H1")
+        return
+
     e200 = ema([x["c"] for x in m5], 200)
 
     r1 = rsi(h1)
@@ -342,51 +416,68 @@ def main():
     k15, d15 = stochastic(m15)
 
     if side == "BUY":
-        if not (
-            entry > e200
-            and r1 > 50
-            and 50 <= r15 <= 70
-            and 50 <= r5 <= 75
-        ):
-            print("BUY filters not confirmed")
-            return
+        ema_ok = entry > e200
+        r1_ok = r1 > 50
+        r15_ok = 45 <= r15 <= 75
+        r5_ok = 45 <= r5 <= 80
 
         stoch = k5 > d5 and k15 > d15
 
     else:
-        if not (
-            entry < e200
-            and r1 < 50
-            and 30 <= r15 <= 50
-            and 25 <= r5 <= 50
-        ):
-            print("SELL filters not confirmed")
-            return
+        ema_ok = entry < e200
+        r1_ok = r1 < 50
+        r15_ok = 25 <= r15 <= 55
+        r5_ok = 20 <= r5 <= 55
 
         stoch = k5 < d5 and k15 < d15
 
+    log(f"EMA200: {e200:.2f} {mark(ema_ok)}")
+    log(f"RSI H1: {r1:.1f} {mark(r1_ok)}")
+    log(f"RSI M15: {r15:.1f} {mark(r15_ok)}")
+    log(f"RSI M5: {r5:.1f} {mark(r5_ok)}")
+    log(f"STOCH: {mark(stoch)}")
+
     swept = sweep(m15, side)
 
+    log(f"Liquidity sweep: {mark(bool(swept))}")
+
     if not swept:
-        print("No liquidity sweep")
+        log("Ожидание снятия ликвидности")
         return
 
     result = setup(m5, side, swept)
 
     if not result:
-        print("No BOS retest")
+        log("BOS/Retest: NO")
+        log("Ожидание BOS и ретеста")
         return
 
     fvg, ob = result
+
     ch = choch(m15, side) or choch(m5, side)
 
-    score = 6 + int(stoch) + int(ch) + int(fvg) + int(ob)
+    score = 2 + sum([
+        ema_ok,
+        r1_ok,
+        r15_ok,
+        r5_ok,
+        stoch,
+        ch,
+        fvg,
+        ob
+    ])
 
-    if score < 9:
-        print("Low setup score:", score)
+    log("BOS/Retest: YES")
+    log(f"CHOCH: {mark(ch)}")
+    log(f"FVG: {mark(fvg)}")
+    log(f"ORDER BLOCK: {mark(ob)}")
+    log(f"SCORE: {score}/10")
+
+    if score < MIN_SCORE:
+        log("Недостаточная оценка сигнала")
         return
 
-    a = atr(m15) 
+    a = atr(m15)
 
     if side == "BUY":
         sl = round(swept["l"] - 0.5*a, 2)
@@ -397,24 +488,30 @@ def main():
         distance = sl - entry
         direction = -1
 
-    
     if distance <= 0 or not 1.5*a <= distance <= 4*a:
-        print("Invalid stop distance")
+        log("Invalid stop distance")
         return
 
     part = FIXED_LOT
     lot = round(part * 5, 2)
+
     risk = lot * distance * CONTRACT
 
-    if risk > MAX_RISK:
-        print("Risk exceeds $500")
-        return
+    log(f"Risk: ${risk:.2f}")
 
+    if risk > MAX_RISK:
+        log("Risk exceeds $500")
+        return
 
     targets = [
         round(entry + direction * distance * r, 2)
         for r in RR
     ]
+
+    profit = sum(
+        abs(tp-entry)*part*CONTRACT
+        for tp in targets
+    )
 
     signal_id = (
         datetime.fromtimestamp(
@@ -423,13 +520,13 @@ def main():
     )
 
     if signal_id in state["signals"]:
-        print("Duplicate signal")
+        log("Duplicate signal")
         return
 
     icon = "🟢" if side == "BUY" else "🔴"
 
     lines = [
-        "🏆 GOLD XAU PRO V5",
+        "🏆 GOLD XAU PRO V6",
         "⚡ AGGRESSIVE INTRADAY",
         "",
         f"{icon} {side} XAUUSD",
@@ -439,14 +536,11 @@ def main():
     ]
 
     for i, tp in enumerate(targets, 1):
-        lines.append(
-            f"TP{i}: {tp:.2f} | {part:.2f} lot"
-        )
+        p = abs(tp-entry)*part*CONTRACT
 
-    profit = sum(
-        abs(tp-entry)*part*CONTRACT
-        for tp in targets
-    )
+        lines.append(
+            f"TP{i}: {tp:.2f} | {part:.2f} lot | ${p:.2f}"
+        )
 
     lines += [
         "",
@@ -455,19 +549,18 @@ def main():
         f"ALL TP TARGET: ${profit:.2f}",
         f"Weighted RR: 1:{profit/risk:.2f}",
         "",
-        f"H4/H1 TREND: {side}",
-        f"EMA 200: {e200:.2f}",
+        f"H4/H1: {side}",
+        f"EMA200: {e200:.2f}",
         f"RSI H1: {r1:.1f}",
         f"RSI M15: {r15:.1f}",
         f"RSI M5: {r5:.1f}",
         f"STOCH M5: {k5:.1f}/{d5:.1f}",
         f"STOCH M15: {k15:.1f}/{d15:.1f}",
-        f"STOCH CONFIRMED: {stoch}",
         "LIQUIDITY SWEEP: YES",
         "BOS: YES",
-        f"CHOCH: {ch}",
-        f"FVG: {fvg}",
-        f"ORDER BLOCK: {ob}",
+        f"CHOCH: {mark(ch)}",
+        f"FVG: {mark(fvg)}",
+        f"ORDER BLOCK: {mark(ob)}",
         f"SETUP SCORE: {score}/10",
         "",
         "🛡 MOVE SL TO BE AFTER TP1",
@@ -480,12 +573,37 @@ def main():
 
     state["signals"].append(signal_id)
     state["signals"] = state["signals"][-500:]
+
     save()
 
-    print("Signal sent:", signal_id)
+    log("Signal sent: " + signal_id)
 
 if __name__ == "__main__":
     try:
         main()
+        heartbeat()
+
+    except Exception as exc:
+        error = type(exc).__name__
+        print("BOT ERROR:", error)
+
+        hour = NOW.strftime("%Y-%m-%d-%H")
+
+        if state.get("error_hour") != hour:
+            try:
+                send(
+                    "⚠️ GOLD XAU PRO V6\n"
+                    "Ошибка анализа рынка\n"
+                    + error
+                    + "\nПроверь GitHub Actions"
+                )
+
+                state["error_hour"] = hour
+
+            except Exception:
+                print("Telegram notification failed")
+
+        raise RuntimeError("Bot execution failed") from None
+
     finally:
         save()
