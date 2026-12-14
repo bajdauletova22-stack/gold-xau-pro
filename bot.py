@@ -1,201 +1,2060 @@
 
-import os, json, urllib.request, urllib.parse, math
+import os
+import json
+import math
+import urllib.request
+import urllib.parse
+
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-VERSION='GOLD XAU PRO V9.1 DIAGNOSTIC'
-BALANCE=2000; CONTRACT=100; LOT=0.03; MAX_RISK=500; TARGET_PROFIT=1000
-MIN_SCORE=7; MIN_RR=1.5; API_LIMIT=800; COOLDOWN=1800; MAX_AGE=300
-STATE=Path('signal_state.json')
-NOW=datetime.now(timezone.utc); TS=NOW.timestamp()
-report=[]
-try: state=json.loads(STATE.read_text())
-except (OSError,ValueError): state={}
-if not isinstance(state,dict): state={}
-for k,v in [('cache',{}),('signals',[]),('active',[])]: state.setdefault(k,v)
-day=NOW.strftime('%Y-%m-%d')
-if state.get('day')!=day: state.update(day=day,requests=0)
+# ==========================================
+# GOLD XAU PRO V10
+# SMART MONEY PRO
+# ==========================================
+
+VERSION = "GOLD XAU PRO V10 SMART MONEY PRO"
+
+BALANCE = 2000
+CONTRACT = 100
+LOT = 0.03
+
+MAX_RISK = 500
+TARGET_PROFIT = 1000
+
+MIN_SCORE = 7
+MIN_RR = 1.5
+MAX_TARGETS = 5
+
+API_LIMIT = 800
+COOLDOWN = 1800
+MAX_AGE = 300
+
+SL_BUFFER_ATR = 0.25
+MIN_SL_ATR = 0.50
+MAX_SL_ATR = 4.0
+
+TP_BUFFER_ATR = 0.15
+TP_GAP_ATR = 0.30
+
+ENABLE_LIQUIDITY_SWEEP = True
+ENABLE_TREND_CONTINUATION = True
+ENABLE_MOMENTUM_BREAKOUT = True
+ENABLE_LIQUIDITY_REVERSAL = False
+ENABLE_BREAKEVEN = True
+
+NOW = datetime.now(timezone.utc)
+TS = NOW.timestamp()
+
+STATE = Path("signal_state.json")
+
+report = []
+
+try:
+    state = json.loads(STATE.read_text())
+except (OSError, ValueError):
+    state = {}
+
+if not isinstance(state, dict):
+    state = {}
+
+state.setdefault("cache", {})
+state.setdefault("signals", [])
+state.setdefault("active", [])
+state.setdefault("history", [])
+
+state.setdefault("stats", {})
+
+for key in [
+    "signals",
+    "closed",
+    "tp_hits",
+    "sl_hits",
+    "be_hits",
+    "uncertain",
+    "profit",
+    "loss"
+]:
+    state["stats"].setdefault(key, 0)
+
+day = NOW.strftime("%Y-%m-%d")
+
+if state.get("day") != day:
+    state["day"] = day
+    state["requests"] = 0
+
+
+# ==========================================
+# STATE / LOG / TELEGRAM
+# ==========================================
+
 def save():
-    tmp=STATE.with_suffix('.tmp'); tmp.write_text(json.dumps(state)); tmp.replace(STATE)
-def log(s): print(s); report.append(str(s))
-def send(s):
-    req=urllib.request.Request('https://api.telegram.org/bot'+os.environ['TELEGRAM_BOT_TOKEN']+'/sendMessage',data=json.dumps({'chat_id':os.environ['TELEGRAM_CHAT_ID'],'text':s}).encode(),headers={'Content-Type':'application/json'})
-    with urllib.request.urlopen(req,timeout=20) as r:
-        if not json.load(r).get('ok'): raise RuntimeError('Telegram error')
-def candles(interval,minutes):
-    sec=minutes*60; bucket=int(TS)//sec; cached=state['cache'].get(interval,{})
-    if cached.get('bucket')==bucket: rows=cached['rows']
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(state))
+    tmp.replace(STATE)
+
+
+def log(message):
+    print(message)
+    report.append(str(message))
+
+
+def mark(value):
+    return "YES" if value else "NO"
+
+
+def send(message):
+
+    token = os.environ["TELEGRAM_BOT_TOKEN"]
+    chat_id = os.environ["TELEGRAM_CHAT_ID"]
+
+    url = (
+        "https://api.telegram.org/bot"
+        + token
+        + "/sendMessage"
+    )
+
+    data = json.dumps({
+        "chat_id": chat_id,
+        "text": message[:4096]
+    }).encode()
+
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={
+            "Content-Type": "application/json"
+        }
+    )
+
+    with urllib.request.urlopen(
+        req, timeout=20
+    ) as response:
+
+        result = json.load(response)
+
+    if not result.get("ok"):
+        raise RuntimeError("Telegram error")
+
+
+# ==========================================
+# MARKET DATA
+# ==========================================
+
+def candles(interval, minutes):
+
+    sec = minutes * 60
+    bucket = int(TS) // sec
+
+    cached = state["cache"].get(
+        interval, {}
+    )
+
+    if cached.get("bucket") == bucket:
+
+        rows = cached["rows"]
+
     else:
-        if state.get('requests',0)>=API_LIMIT: raise RuntimeError('API limit')
-        state['requests']=state.get('requests',0)+1; save()
-        q=urllib.parse.urlencode(dict(symbol='XAU/USD',interval=interval,outputsize=300,timezone='UTC',apikey=os.environ['TWELVE_DATA_API_KEY']))
-        with urllib.request.urlopen('https://api.twelvedata.com/time_series?'+q,timeout=20) as r: data=json.load(r)
-        if 'values' not in data: raise RuntimeError('Market data unavailable')
-        rows=[]
-        for v in data['values']:
-            t=datetime.fromisoformat(v['datetime']); t=t if t.tzinfo else t.replace(tzinfo=timezone.utc)
-            if t.timestamp()+sec<=TS: rows.append(dict(t=t.timestamp(),**{k:float(v[n]) for k,n in [('o','open'),('h','high'),('l','low'),('c','close')]}))
-        rows.sort(key=lambda x:x['t']); state['cache'][interval]=dict(bucket=bucket,rows=rows); save()
-    if len(rows)<220 or not sec<=TS-rows[-1]['t']<=2*sec+180: raise RuntimeError('Stale/insufficient data '+interval)
+
+        if state.get("requests", 0) >= API_LIMIT:
+            raise RuntimeError("API limit")
+
+        state["requests"] = (
+            state.get("requests", 0) + 1
+        )
+
+        save()
+
+        params = urllib.parse.urlencode({
+            "symbol": "XAU/USD",
+            "interval": interval,
+            "outputsize": 300,
+            "timezone": "UTC",
+            "apikey": os.environ[
+                "TWELVE_DATA_API_KEY"
+            ]
+        })
+
+        url = (
+            "https://api.twelvedata.com/"
+            "time_series?"
+            + params
+        )
+
+        with urllib.request.urlopen(
+            url, timeout=20
+        ) as response:
+
+            data = json.load(response)
+
+        if "values" not in data:
+            raise RuntimeError(
+                "Market data unavailable"
+            )
+
+        rows = []
+
+        for v in data["values"]:
+
+            dt = datetime.fromisoformat(
+                v["datetime"]
+            )
+
+            if dt.tzinfo is None:
+                dt = dt.replace(
+                    tzinfo=timezone.utc
+                )
+
+            t = dt.timestamp()
+
+            if t + sec <= TS:
+
+                row = {
+                    "t": t,
+                    "o": float(v["open"]),
+                    "h": float(v["high"]),
+                    "l": float(v["low"]),
+                    "c": float(v["close"])
+                }
+
+                if all(
+                    math.isfinite(row[k])
+                    for k in ("o", "h", "l", "c")
+                ):
+                    rows.append(row)
+
+        rows = sorted(
+            {x["t"]: x for x in rows}.values(),
+            key=lambda x: x["t"]
+        )
+
+        if len(rows) < 220:
+            raise RuntimeError(
+                "Insufficient candles"
+            )
+
+        state["cache"][interval] = {
+            "bucket": bucket,
+            "rows": rows
+        }
+
+        save()
+
+    if len(rows) < 220:
+        raise RuntimeError(
+            "Insufficient candles"
+        )
+
+    age = TS - rows[-1]["t"]
+
+    if not sec <= age <= 2 * sec + 180:
+
+        raise RuntimeError(
+            "Stale market data " + interval
+        )
+
     return rows
 
-def ema(v,n):
-    e=sum(v[:n])/n
-    for x in v[n:]: e+=(x-e)*2/(n+1)
-    return e
-def rsi(rows,n=14):
-    d=[b['c']-a['c'] for a,b in zip(rows,rows[1:])]; g=sum(max(x,0) for x in d[:n])/n; l=sum(max(-x,0) for x in d[:n])/n
-    for x in d[n:]: g=(g*(n-1)+max(x,0))/n; l=(l*(n-1)+max(-x,0))/n
-    return 100-100/(1+g/l) if l else (100 if g else 50)
-def atr(rows,n=14):
-    return sum(max(b['h']-b['l'],abs(b['h']-a['c']),abs(b['l']-a['c'])) for a,b in list(zip(rows,rows[1:]))[-n:])/n
-def stochastic(rows):
-    raw=[]
-    for i in range(13,len(rows)):
-        w=rows[i-13:i+1]; hi=max(x['h'] for x in w); lo=min(x['l'] for x in w); raw.append(100*(rows[i]['c']-lo)/(hi-lo) if hi>lo else 50)
-    k=[sum(raw[i-2:i+1])/3 for i in range(2,len(raw))]; return k[-1],sum(k[-3:])/3
-def trend(rows):
-    c=[x['c'] for x in rows]; a,b=ema(c,20),ema(c,50)
-    return 'BUY' if c[-1]>a>b else 'SELL' if c[-1]<a<b else None
-def pivots(rows):
-    return ([rows[i]['h'] for i in range(2,len(rows)-2) if all(rows[i]['h']>rows[j]['h'] for j in (i-2,i-1,i+1,i+2))],[rows[i]['l'] for i in range(2,len(rows)-2) if all(rows[i]['l']<rows[j]['l'] for j in (i-2,i-1,i+1,i+2))])
-def choch(rows,side):
-    for i in range(len(rows)-8,len(rows)):
-        h,l=pivots(rows[i-40:i]); a,b=rows[i-1],rows[i]
-        if len(h)<2 or len(l)<2: continue
-        if side=='BUY' and h[-1]<h[-2] and l[-1]<l[-2] and a['c']<=h[-1]<b['c']: return True
-        if side=='SELL' and h[-1]>h[-2] and l[-1]>l[-2] and a['c']>=l[-1]>b['c']: return True
-    return False
-def sweep(rows,side):
-    for i in range(len(rows)-1,len(rows)-9,-1):
-        b=rows[i]; w=rows[i-10:i]; lo=min(x['l'] for x in w); hi=max(x['h'] for x in w)
-        if side=='BUY' and b['l']<lo<b['c'] or side=='SELL' and b['h']>hi>b['c']: return b
-    return None
-def bos(rows,i,side):
-    w=rows[i-6:i]; b=rows[i]; return b['c']>max(x['h'] for x in w) if side=='BUY' else b['c']<min(x['l'] for x in w)
-def retest(rows,i,lo,hi,side):
-    b=rows[-1]; mid=rows[i+1:-1]
-    if lo>=hi or b['l']>hi or b['h']<lo: return False
-    return b['c']>hi and b['c']>b['o'] and all(x['l']>lo for x in mid) if side=='BUY' else b['c']<lo and b['c']<b['o'] and all(x['h']<hi for x in mid)
-def setup(rows,side,swept=None):
-    for i in range(len(rows)-2,len(rows)-10,-1):
-        b=rows[i]
-        if swept and b['t']<swept['t']+900 or not bos(rows,i,side): continue
-        buy=side=='BUY'; lo,hi=(rows[i-2]['h'],b['l']) if buy else (b['h'],rows[i-2]['l']); f=retest(rows,i,lo,hi,side); ob=False
-        for x in reversed(rows[i-6:i]):
-            if (x['c']<x['o'] if buy else x['c']>x['o']): ob=retest(rows,i,x['l'],x['h'],side); break
-        if f or ob: return dict(i=i,fvg=f,ob=ob)
-def momentum(rows,side,ok):
-    i=len(rows)-1; b=rows[i]; a=atr(rows[:-1]); body=abs(b['c']-b['o']); rng=b['h']-b['l']; w=rows[i-6:i]; buy=side=='BUY'
-    dist=b['c']-max(x['h'] for x in w) if buy else min(x['l'] for x in w)-b['c']
-    if ok and a>0 and rng>0 and bos(rows,i,side) and (b['c']>b['o'] if buy else b['c']<b['o']) and 1<=body/a<=2.5 and body/rng>=.7 and 0<dist<=1.5*a:
-        return dict(i=i,fvg=b['l']>rows[i-2]['h'] if buy else b['h']<rows[i-2]['l'],ob=False)
 
-def smart_targets(entry,side,m5,m15,h1,h4):
-    buy=side=='BUY'; buf=max(.20,.15*atr(m5)); gap=max(.50,.30*atr(m15)); levels=[]
-    def add(price,label,weight):
-        if (price-entry)*(1 if buy else -1)>buf+gap: levels.append((price,label,weight))
-    for tf,rows,w in [('M5',m5[-120:],1),('M15',m15[-160:],2),('H1',h1[-200:],3),('H4',h4[-250:],4)]:
-        hi,lo=pivots(rows); vals=hi if buy else lo
-        for v in vals: add(v,('RESISTANCE ' if buy else 'SUPPORT ')+tf,w)
-        for a,b in zip(sorted(vals),sorted(vals)[1:]):
-            if abs(a-b)<=buf: add((a+b)/2,('EQH ' if buy else 'EQL ')+tf,w+1)
-    # Previous UTC day and completed UTC session windows (approximate, not broker sessions).
-    days={}
-    for b in m15: days.setdefault(datetime.fromtimestamp(b['t'],timezone.utc).date(),[]).append(b)
-    prev=(NOW-timedelta(days=1)).date(); bars=days.get(prev,[])
-    if len(bars)>=80: add(max(x['h'] for x in bars) if buy else min(x['l'] for x in bars),'PREVIOUS DAY',4)
-    for label,start,end in [('ASIA',0,8),('LONDON',8,13),('NEW YORK',13,21)]:
-        if NOW.hour<end: continue
-        bars=[x for x in days.get(NOW.date(),[]) if start<=datetime.fromtimestamp(x['t'],timezone.utc).hour<end]
-        if len(bars)==(end-start)*4: add(max(x['h'] for x in bars) if buy else min(x['l'] for x in bars),label,3)
-    levels.sort(key=lambda x:abs(x[0]-entry)); groups=[]
-    for x in levels:
-        if groups and abs(x[0]-groups[-1][0][0])<gap: groups[-1].append(x)
-        else: groups.append([x])
-    out=[]
+# ==========================================
+# INDICATORS
+# ==========================================
+
+def ema(values, period):
+
+    result = sum(
+        values[:period]
+    ) / period
+
+    k = 2 / (period + 1)
+
+    for value in values[period:]:
+
+        result += (
+            value - result
+        ) * k
+
+    return result
+
+
+def rsi(rows, period=14):
+
+    changes = [
+        b["c"] - a["c"]
+        for a, b in zip(
+            rows, rows[1:]
+        )
+    ]
+
+    gains = [
+        max(x, 0) for x in changes
+    ]
+
+    losses = [
+        max(-x, 0) for x in changes
+    ]
+
+    g = sum(
+        gains[:period]
+    ) / period
+
+    l = sum(
+        losses[:period]
+    ) / period
+
+    for a, b in zip(
+        gains[period:],
+        losses[period:]
+    ):
+
+        g = (
+            g * (period - 1) + a
+        ) / period
+
+        l = (
+            l * (period - 1) + b
+        ) / period
+
+    if l == 0:
+        return 100 if g else 50
+
+    return 100 - 100 / (1 + g / l)
+
+
+def atr(rows, period=14):
+
+    tr = []
+
+    for a, b in zip(
+        rows, rows[1:]
+    ):
+
+        tr.append(max(
+            b["h"] - b["l"],
+            abs(b["h"] - a["c"]),
+            abs(b["l"] - a["c"])
+        ))
+
+    return sum(
+        tr[-period:]
+    ) / period
+
+
+def stochastic(rows):
+
+    raw = []
+
+    for i in range(13, len(rows)):
+
+        window = rows[i-13:i+1]
+
+        hi = max(
+            x["h"] for x in window
+        )
+
+        lo = min(
+            x["l"] for x in window
+        )
+
+        raw.append(
+            100 * (
+                rows[i]["c"] - lo
+            ) / (hi - lo)
+            if hi > lo else 50
+        )
+
+    k = [
+        sum(raw[i-2:i+1]) / 3
+        for i in range(2, len(raw))
+    ]
+
+    return k[-1], sum(k[-3:]) / 3
+
+
+# ==========================================
+# TREND
+# ==========================================
+
+def trend(rows):
+
+    c = [x["c"] for x in rows]
+
+    e20 = ema(c, 20)
+    e50 = ema(c, 50)
+
+    if c[-1] > e20 > e50:
+        return "BUY"
+
+    if c[-1] < e20 < e50:
+        return "SELL"
+
+    return None
+
+
+# ==========================================
+# STRUCTURE PRO
+# CONFIRMED SWING HIGH / LOW
+# ==========================================
+
+def swings(rows, depth=2):
+
+    highs = []
+    lows = []
+
+    for i in range(
+        depth, len(rows) - depth
+    ):
+
+        others = (
+            rows[i-depth:i]
+            + rows[i+1:i+depth+1]
+        )
+
+        if all(
+            rows[i]["h"] > x["h"]
+            for x in others
+        ):
+
+            highs.append({
+                "price": rows[i]["h"],
+                "index": i,
+                "time": rows[i]["t"]
+            })
+
+        if all(
+            rows[i]["l"] < x["l"]
+            for x in others
+        ):
+
+            lows.append({
+                "price": rows[i]["l"],
+                "index": i,
+                "time": rows[i]["t"]
+            })
+
+    return highs, lows
+
+
+# ==========================================
+# BOS PRO
+# ==========================================
+
+def bos(rows, i, side):
+
+    previous = rows[max(0, i-60):i]
+
+    if len(previous) < 10:
+        return False
+
+    highs, lows = swings(previous)
+
+    current = rows[i]["c"]
+    prior = rows[i-1]["c"]
+
+    if side == "BUY" and highs:
+
+        level = highs[-1]["price"]
+
+        return prior <= level < current
+
+    if side == "SELL" and lows:
+
+        level = lows[-1]["price"]
+
+        return prior >= level > current
+
+    return False
+
+
+# ==========================================
+# CHOCH PRO
+# ==========================================
+
+def choch(rows, side):
+
+    for i in range(
+        len(rows)-8, len(rows)
+    ):
+
+        highs, lows = swings(
+            rows[max(0, i-60):i]
+        )
+
+        if len(highs) < 2:
+            continue
+
+        if len(lows) < 2:
+            continue
+
+        h1 = highs[-2]["price"]
+        h2 = highs[-1]["price"]
+
+        l1 = lows[-2]["price"]
+        l2 = lows[-1]["price"]
+
+        a = rows[i-1]["c"]
+        b = rows[i]["c"]
+
+        if side == "BUY":
+
+            if (
+                h2 < h1
+                and l2 < l1
+                and a <= h2 < b
+            ):
+                return True
+
+        else:
+
+            if (
+                h2 > h1
+                and l2 > l1
+                and a >= l2 > b
+            ):
+                return True
+
+    return False
+
+
+# ==========================================
+# LIQUIDITY SWEEP PRO
+# BSL / SSL
+# ==========================================
+
+def sweep(rows, side):
+
+    for i in range(
+        len(rows)-1,
+        len(rows)-9,
+        -1
+    ):
+
+        previous = rows[
+            max(0, i-40):i
+        ]
+
+        highs, lows = swings(previous)
+
+        b = rows[i]
+
+        if side == "BUY" and lows:
+
+            level = lows[-1]["price"]
+
+            if b["l"] < level < b["c"]:
+
+                return dict(
+                    b,
+                    level=level,
+                    liquidity="SSL"
+                )
+
+        if side == "SELL" and highs:
+
+            level = highs[-1]["price"]
+
+            if b["h"] > level > b["c"]:
+
+                return dict(
+                    b,
+                    level=level,
+                    liquidity="BSL"
+                )
+
+    return None
+
+
+# ==========================================
+# RETEST
+# ==========================================
+
+def retest(rows, i, lo, hi, side):
+
+    last = rows[-1]
+
+    if lo >= hi:
+        return False
+
+    if last["l"] > hi:
+        return False
+
+    if last["h"] < lo:
+        return False
+
+    middle = rows[i+1:-1]
+
+    if side == "BUY":
+
+        return (
+            last["c"] > hi
+            and last["c"] > last["o"]
+            and all(
+                x["l"] > lo
+                for x in middle
+            )
+        )
+
+    return (
+        last["c"] < lo
+        and last["c"] < last["o"]
+        and all(
+            x["h"] < hi
+            for x in middle
+        )
+    )
+
+
+# ==========================================
+# FVG / ORDER BLOCK SETUP
+# ==========================================
+
+def setup(rows, side, swept=None):
+
+    for i in range(
+        len(rows)-2,
+        len(rows)-12,
+        -1
+    ):
+
+        b = rows[i]
+
+        if swept:
+
+            if b["t"] < swept["t"] + 900:
+                continue
+
+        if not bos(rows, i, side):
+            continue
+
+        buy = side == "BUY"
+
+        if buy:
+
+            lo = rows[i-2]["h"]
+            hi = b["l"]
+
+        else:
+
+            lo = b["h"]
+            hi = rows[i-2]["l"]
+
+        fvg = retest(
+            rows, i, lo, hi, side
+        )
+
+        ob = False
+
+        for x in reversed(
+            rows[i-8:i]
+        ):
+
+            opposite = (
+                x["c"] < x["o"]
+                if buy else
+                x["c"] > x["o"]
+            )
+
+            if opposite:
+
+                ob = retest(
+                    rows,
+                    i,
+                    x["l"],
+                    x["h"],
+                    side
+                )
+
+                break
+
+        if fvg or ob:
+
+            return {
+                "i": i,
+                "fvg": fvg,
+                "ob": ob
+            }
+
+    return None
+
+
+# ==========================================
+# MOMENTUM BREAKOUT PRO
+# ==========================================
+
+def momentum(rows, side, filters_ok):
+
+    i = len(rows)-1
+
+    b = rows[i]
+
+    a = atr(rows[:-1])
+
+    if a <= 0:
+        return None
+
+    buy = side == "BUY"
+
+    body = abs(
+        b["c"] - b["o"]
+    )
+
+    rng = b["h"] - b["l"]
+
+    highs, lows = swings(
+        rows[max(0, i-60):i]
+    )
+
+    levels = highs if buy else lows
+
+    if not levels:
+        log("Momentum: no swing level")
+        return None
+
+    level = levels[-1]["price"]
+
+    dist = (
+        b["c"] - level
+        if buy else
+        level - b["c"]
+    )
+
+    checks = {
+        "Filters": filters_ok,
+        "BOS": bos(rows, i, side),
+        "Direction": (
+            b["c"] > b["o"]
+            if buy else
+            b["c"] < b["o"]
+        ),
+        "Impulse ATR": (
+            1 <= body / a <= 2.5
+        ),
+        "Body ratio": (
+            rng > 0
+            and body / rng >= 0.70
+        ),
+        "Breakout distance": (
+            0 < dist <= 1.5 * a
+        )
+    }
+
+    for name, value in checks.items():
+
+        log(
+            f"Momentum {name}: "
+            + mark(value)
+        )
+
+    log(
+        f"Momentum body/ATR: {body/a:.2f}"
+    )
+
+    if not all(checks.values()):
+        return None
+
+    fvg = (
+        b["l"] > rows[i-2]["h"]
+        if buy else
+        b["h"] < rows[i-2]["l"]
+    )
+
+    return {
+        "i": i,
+        "fvg": fvg,
+        "ob": False
+    }
+
+
+# ==========================================
+# SMART STOP LOSS
+# ==========================================
+
+def smart_stop(
+    entry, side, structure, m5, m15
+):
+
+    a5 = atr(m5)
+    a15 = atr(m15)
+
+    if a5 <= 0 or a15 <= 0:
+        return None
+
+    buffer = max(
+        0.20, a5 * SL_BUFFER_ATR
+    )
+
+    if side == "BUY":
+
+        level = min(
+            x["l"] for x in structure
+        )
+
+        sl = math.floor(
+            (level-buffer)*100
+        ) / 100
+
+        distance = entry-sl
+
+    else:
+
+        level = max(
+            x["h"] for x in structure
+        )
+
+        sl = math.ceil(
+            (level+buffer)*100
+        ) / 100
+
+        distance = sl-entry
+
+    log(f"Structure: {level:.2f}")
+    log(f"SL buffer: {buffer:.2f}")
+    log(f"SMART SL: {sl:.2f}")
+    log(f"SL distance: {distance:.2f}")
+
+    if not (
+        MIN_SL_ATR*a15
+        <= distance
+        <= MAX_SL_ATR*a15
+    ):
+
+        log("Rejected: SL distance")
+        return None
+
+    return sl
+
+
+# ==========================================
+# SMART TARGETS PRO
+# ==========================================
+
+def smart_targets(
+    entry, side, m5, m15, h1, h4
+):
+
+    buy = side == "BUY"
+
+    direction = 1 if buy else -1
+
+    buffer = max(
+        0.20,
+        atr(m5)*TP_BUFFER_ATR
+    )
+
+    gap = max(
+        0.50,
+        atr(m15)*TP_GAP_ATR
+    )
+
+    levels = []
+
+    def add(price, label, score):
+
+        distance = (
+            price-entry
+        ) * direction
+
+        if distance > buffer + gap:
+
+            levels.append({
+                "price": price,
+                "label": label,
+                "score": score
+            })
+
+    frames = [
+        ("M5", m5[-120:], 1),
+        ("M15", m15[-160:], 2),
+        ("H1", h1[-200:], 3),
+        ("H4", h4[-250:], 4)
+    ]
+
+    for tf, rows, weight in frames:
+
+        highs, lows = swings(rows)
+
+        source = highs if buy else lows
+
+        for pivot in source:
+
+            price = pivot["price"]
+
+            i = pivot["index"]
+
+            future = rows[i+1:]
+
+            tolerance = max(
+                buffer,
+                atr(rows)*0.10
+            )
+
+            broken = any(
+                x["c"] > price+tolerance
+                if buy else
+                x["c"] < price-tolerance
+                for x in future
+            )
+
+            if broken:
+                continue
+
+            touches = 0
+            touching = False
+
+            for b in future:
+
+                hit = (
+                    b["l"] <= price+tolerance
+                    and b["h"] >= price-tolerance
+                )
+
+                if hit and not touching:
+                    touches += 1
+
+                touching = hit
+
+            freshness = (
+                2 if len(rows)-i <= 40
+                else 1
+                if len(rows)-i <= 100
+                else 0
+            )
+
+            score = (
+                weight
+                + freshness
+                + min(touches, 3)
+            )
+
+            label = (
+                "RESISTANCE "
+                if buy else
+                "SUPPORT "
+            ) + tf
+
+            add(price, label, score)
+
+        for a, b in zip(
+            source, source[1:]
+        ):
+
+            p1 = a["price"]
+            p2 = b["price"]
+
+            if abs(p1-p2) <= buffer:
+
+                price = (p1+p2)/2
+
+                later = rows[
+                    b["index"]+1:
+                ]
+
+                broken = any(
+                    x["c"] > price+buffer
+                    if buy else
+                    x["c"] < price-buffer
+                    for x in later
+                )
+
+                if not broken:
+
+                    add(
+                        price,
+                        (
+                            "EQH "
+                            if buy else
+                            "EQL "
+                        ) + tf,
+                        weight+2
+                    )
+
+    # Previous completed trading day
+    # and approximate UTC sessions.
+
+    days = {}
+
+    for b in m15:
+
+        dt = datetime.fromtimestamp(
+            b["t"], timezone.utc
+        )
+
+        days.setdefault(
+            dt.date(), []
+        ).append(b)
+
+    previous_days = sorted(
+        d for d in days
+        if d < NOW.date()
+        and len(days[d]) >= 80
+    )
+
+    def add_extreme(bars, label, score):
+
+        if not bars:
+            return
+
+        price = (
+            max(x["h"] for x in bars)
+            if buy else
+            min(x["l"] for x in bars)
+        )
+
+        end = bars[-1]["t"]
+
+        broken = any(
+            (
+                x["c"] > price+buffer
+                if buy else
+                x["c"] < price-buffer
+            )
+            for x in m15
+            if x["t"] > end
+        )
+
+        if not broken:
+            add(price, label, score)
+
+    if previous_days:
+
+        add_extreme(
+            days[previous_days[-1]],
+            "PREVIOUS DAY",
+            5
+        )
+
+    for label, start, end in [
+        ("ASIA", 0, 8),
+        ("LONDON", 8, 13),
+        ("NEW YORK", 13, 21)
+    ]:
+
+        if NOW.hour < end:
+            continue
+
+        bars = [
+            x for x in days.get(
+                NOW.date(), []
+            )
+            if start <= datetime.fromtimestamp(
+                x["t"], timezone.utc
+            ).hour < end
+        ]
+
+        if len(bars) == (end-start)*4:
+
+            add_extreme(
+                bars, label, 4
+            )
+
+    levels.sort(
+        key=lambda x: abs(
+            x["price"]-entry
+        )
+    )
+
+    groups = []
+
+    for level in levels:
+
+        if groups and abs(
+            level["price"]
+            - groups[-1][0]["price"]
+        ) < gap:
+
+            groups[-1].append(level)
+
+        else:
+
+            groups.append([level])
+
+    targets = []
+
     for group in groups:
-        nearest=group[0][0]; best=max(group,key=lambda x:x[2]); tp=math.floor((nearest-buf)*100)/100 if buy else math.ceil((nearest+buf)*100)/100
-        if (tp-entry)*(1 if buy else -1)<=0 or any(abs(tp-x[0])<gap for x in out): continue
-        out.append((tp,best[1],best[2]+min(3,len(group)-1)))
-        if len(out)==5: break
-    return out
+
+        nearest = group[0]["price"]
+
+        best = max(
+            group,
+            key=lambda x: x["score"]
+        )
+
+        labels = {
+            x["label"] for x in group
+        }
+
+        strength = (
+            best["score"]
+            + min(3, len(labels)-1)
+        )
+
+        if buy:
+
+            tp = math.floor(
+                (nearest-buffer)*100
+            ) / 100
+
+        else:
+
+            tp = math.ceil(
+                (nearest+buffer)*100
+            ) / 100
+
+        if (
+            tp-entry
+        ) * direction <= 0:
+
+            continue
+
+        if any(
+            abs(tp-x["price"]) < gap
+            for x in targets
+        ):
+            continue
+
+        targets.append({
+            "price": tp,
+            "label": best["label"],
+            "strength": strength
+        })
+
+        if len(targets) >= MAX_TARGETS:
+            break
+
+    return targets
+
+
+# ==========================================
+# STATISTICS / ACTIVE SIGNAL MANAGEMENT
+# ==========================================
+
+def book_result(amount):
+
+    if amount >= 0:
+
+        state["stats"]["profit"] += amount
+
+    else:
+
+        state["stats"]["loss"] += abs(amount)
+
+
+def finish_signal(signal, reason):
+
+    signal["closed"] = True
+    signal["result"] = reason
+
+    state["stats"]["closed"] += 1
+
+    state["history"].append(signal)
+
+    state["history"] = (
+        state["history"][-500:]
+    )
+
+    log(
+        "Model signal closed: "
+        + reason
+    )
+
 
 def reconcile(m5):
-    # Model only: closed candles, stop-first on ambiguous bars, no broker fills.
-    for s in state['active']:
-        if s.get('closed'): continue
+
+    for s in state["active"]:
+
+        if s.get("closed"):
+            continue
+
+        # Compatibility with V9.1.
+        # Recover original entry from the
+        # original risk and stop distance.
+
+        if "entry" not in s:
+
+            count = s.get(
+                "initial_count", 5
+            )
+
+            distance = s.get(
+                "risk", 0
+            ) / (count*LOT*CONTRACT)
+
+            # Original target count cannot
+            # always be recovered safely.
+
+            s["uncertain"] = True
+
+            log(
+                "Legacy signal: "
+                "entry not verified"
+            )
+
+            # Track original SL and remaining
+            # targets without BE or P/L claims.
+
+        buy = s["side"] == "BUY"
+
         for b in m5:
-            if b['t']<s['cursor']: continue
-            if b['t']>s['cursor']: s['uncertain']=True; break
-            buy=s['side']=='BUY'; stop=b['l']<=s['sl'] if buy else b['h']>=s['sl']
-            if stop: s['closed']=True; break
-            while s['remaining'] and (b['h']>=s['remaining'][0] if buy else b['l']<=s['remaining'][0]): s['remaining'].pop(0)
-            s['cursor']=b['t']+300
-            if not s['remaining']: s['closed']=True; break
-    state['active']=[s for s in state['active'] if not s.get('closed')]; save()
+
+            if b["t"] < s["cursor"]:
+                continue
+
+            if b["t"] > s["cursor"]:
+
+                if not s.get("gap_reported"):
+
+                    state["stats"][
+                        "uncertain"
+                    ] += 1
+
+                    s["gap_reported"] = True
+
+                s["uncertain"] = True
+
+                log(
+                    "History gap: "
+                    "model result uncertain"
+                )
+
+                # Resume tracking from the
+                # next available closed bar.
+
+                s["cursor"] = b["t"]
+
+            stop_hit = (
+                b["l"] <= s["sl"]
+                if buy else
+                b["h"] >= s["sl"]
+            )
+
+            # Conservative assumption:
+            # SL first when candle touches
+            # both stop and target.
+
+            if stop_hit:
+
+                be = s.get("be", False)
+
+                if not s.get("uncertain"):
+
+                    entry = s["entry"]
+
+                    pnl = (
+                        s["sl"]-entry
+                    ) * (
+                        1 if buy else -1
+                    )
+
+                    pnl *= (
+                        len(s["remaining"])
+                        * LOT
+                        * CONTRACT
+                    )
+
+                    book_result(pnl)
+
+                    key = (
+                        "be_hits"
+                        if be else
+                        "sl_hits"
+                    )
+
+                    state["stats"][key] += 1
+
+                finish_signal(
+                    s,
+                    "UNCERTAIN"
+                    if s.get("uncertain")
+                    else "BE" if be else "SL"
+                )
+
+                break
+
+            while s["remaining"]:
+
+                tp = s["remaining"][0]
+
+                hit = (
+                    b["h"] >= tp
+                    if buy else
+                    b["l"] <= tp
+                )
+
+                if not hit:
+                    break
+
+                s["remaining"].pop(0)
+
+                s["hits"] = (
+                    s.get("hits", 0)+1
+                )
+
+                log(
+                    f"Model TP{s['hits']}: "
+                    f"{tp:.2f}"
+                )
+
+                if not s.get("uncertain"):
+
+                    state["stats"][
+                        "tp_hits"
+                    ] += 1
+
+                    amount = abs(
+                        tp-s["entry"]
+                    ) * LOT * CONTRACT
+
+                    book_result(amount)
+
+                if (
+                    ENABLE_BREAKEVEN
+                    and s["hits"] == 1
+                    and "entry" in s
+                    and not s.get("uncertain")
+                ):
+
+                    # BE becomes effective
+                    # from the next candle.
+
+                    s["pending_be"] = True
+
+            if s.get("pending_be"):
+
+                s["sl"] = s["entry"]
+                s["be"] = True
+
+                s["pending_be"] = False
+
+                log("Model SL moved to BE")
+
+            s["cursor"] = b["t"]+300
+
+            if not s["remaining"]:
+
+                finish_signal(
+                    s,
+                    "UNCERTAIN"
+                    if s.get("uncertain")
+                    else "ALL TP"
+                )
+
+                break
+
+    state["active"] = [
+        s for s in state["active"]
+        if not s.get("closed")
+    ]
+
+    save()
+
+
+# ==========================================
+# MAIN ANALYSIS
+# ==========================================
 
 def main():
-    broker=NOW+timedelta(hours=2); mins=broker.hour*60+broker.minute
-    if broker.weekday()>=5 or not 61<=mins<(1437 if broker.weekday()==4 else 1438): log('Market closed (approximate schedule)'); return
-    m5,m15,h1,h4=[candles(i,n) for i,n in [('5min',5),('15min',15),('1h',60),('4h',240)]]
-    log(f'Market data OK | XAUUSD close M5: {m5[-1]["c"]:.2f} | age: {TS-m5[-1]["t"]-300:.0f}s')
-    log(f'H4: {trend(h4)} | H1: {trend(h1)}')
+
+    # Approximate broker schedule.
+
+    broker = NOW + timedelta(hours=2)
+
+    minutes = (
+        broker.hour*60
+        + broker.minute
+    )
+
+    if (
+        broker.weekday() >= 5
+        or not 61 <= minutes < (
+            1437
+            if broker.weekday() == 4
+            else 1438
+        )
+    ):
+
+        log("Market closed")
+        return
+
+    m5 = candles("5min", 5)
+    m15 = candles("15min", 15)
+    h1 = candles("1h", 60)
+    h4 = candles("4h", 240)
+
+    entry = round(
+        m5[-1]["c"], 2
+    )
+
+    age = TS-m5[-1]["t"]-300
+
+    log("Market data OK")
+    log(f"XAUUSD: {entry:.2f}")
+    log(f"Data age: {age:.0f}s")
+
     reconcile(m5)
-    if state['active']: log(f'Active model signal: new entries blocked | count={len(state["active"])} | uncertain={any(x.get("uncertain") for x in state["active"])}'); return
-    if TS-state.get('last_signal_ts',0)<COOLDOWN: log('Cooldown'); return
-    if not 0<=TS-m5[-1]['t']-300<=MAX_AGE: log('Stale signal'); return
-    entry=round(m5[-1]['c'],2); side=trend(h4)
-    if not side or trend(h1)!=side: log('Waiting H4/H1'); return
-    buy=side=='BUY'; e=ema([x['c'] for x in m5],200); r1,r15,r5=map(rsi,[h1,m15,m5]); k5,d5=stochastic(m5); k15,d15=stochastic(m15)
-    eo=entry>e if buy else entry<e; ro=r1>50 if buy else r1<50; r15o=45<=r15<=75 if buy else 25<=r15<=55; r5o=45<=r5<=80 if buy else 20<=r5<=55; st=k5>d5 and k15>d15 if buy else k5<d5 and k15<d15
-    mo=50<=r15<=75 and 55<=r5<=70 if buy else 25<=r15<=50 and 30<=r5<=45
-    ch=choch(m15,side) or choch(m5,side); sw=sweep(m15,side); a=atr(m15)
-    log(f'EMA200={e:.2f} | RSI H1/M15/M5={r1:.1f}/{r15:.1f}/{r5:.1f}')
-    log(f'STOCH M5={k5:.1f}/{d5:.1f} | M15={k15:.1f}/{d15:.1f} | ATR M15={a:.2f}')
-    log(f'Filters EMA={eo} RSI H1={ro} RSI M15={r15o} RSI M5={r5o} STOCH={st} Momentum RSI={mo} Sweep={bool(sw)} CHOCH={ch}')
-    if a<=0: log('Rejected: invalid ATR'); return
-    candidates=[('LIQUIDITY SWEEP',setup(m5,side,sw) if sw else None),('TREND CONTINUATION',setup(m5,side) if eo and ro and r15o else None),('MOMENTUM BREAKOUT',momentum(m5,side,eo and ro and mo))]
-    targets=smart_targets(entry,side,m5,m15,h1,h4); valid=[]
-    log(f'Targets found: {len(targets)}')
-    for i,(tp,label,strength) in enumerate(targets,1): log(f'TP{i}: {tp:.2f} | {label} | strength={strength} | profit=${abs(tp-entry)*LOT*CONTRACT:.2f}')
-    for mode,r in candidates:
-        if not r: log(f'{mode}: no setup'); continue
-        mom=mode=='MOMENTUM BREAKOUT'; score=2+sum([eo,ro,r15o,r5o,st,ch,r['fvg'],True if mom else r['ob']]); log(f'{mode}: {score}/10')
-        if score<MIN_SCORE: log(f'Rejected {mode}: score {score} < {MIN_SCORE}'); continue
-        sid=datetime.fromtimestamp(m5[r['i']]['t'],timezone.utc).strftime('%Y%m%d%H%M')+side
-        sweepid=datetime.fromtimestamp(sw['t'],timezone.utc).strftime('%Y%m%d%H%M')+side if mode=='LIQUIDITY SWEEP' else None
-        if sid in state['signals'] or sweepid in state['signals']: log(f'Rejected {mode}: duplicate BOS/sweep {sid} / {sweepid}'); continue
-        w=[sw] if mode=='LIQUIDITY SWEEP' else m5[-3:] if mom else m5[max(0,r['i']-6):]
-        sl=round(min(x['l'] for x in w)-.5*a,2) if buy else round(max(x['h'] for x in w)+.5*a,2); dist=(entry-sl) if buy else (sl-entry)
-        low=(1 if mom else 1.5)*a; high=(3.5 if mom else 4)*a
-        log(f'{mode}: SL={sl:.2f} | distance={dist:.2f} | allowed={low:.2f}..{high:.2f}')
-        if not low<=dist<=high: log(f'Rejected {mode}: stop distance outside ATR range'); continue
-        risk=round(len(targets)*LOT*CONTRACT*dist,2); profit=sum(abs(x[0]-entry)*LOT*CONTRACT for x in targets)
-        log(f'{mode}: risk=${risk:.2f} | profit=${profit:.2f} | RR={profit/risk if risk else 0:.2f}')
-        if not risk: log(f'Rejected {mode}: no targets or zero risk'); continue
-        if risk>MAX_RISK: log(f'Rejected {mode}: risk exceeds ${MAX_RISK}'); continue
-        if profit/risk<MIN_RR: log(f'Rejected {mode}: RR below {MIN_RR}'); continue
-        valid.append((score,profit/risk,mode,r,sid,sweepid,sl,risk,profit))
-    if not valid: log('No valid setup'); return
-    score,rr,mode,r,sid,sweepid,sl,risk,profit=max(valid,key=lambda x:(x[0],x[1])); local=NOW+timedelta(hours=5)
-    lines=[VERSION,'SMART TARGETS PRO | DIAGNOSTIC',f'{side} XAUUSD',f'ENTRY: {entry:.2f}',f'SL: {sl:.2f}',f'STRATEGY: {mode}']
-    for i,(tp,label,strength) in enumerate(targets,1): lines.append(f'TP{i}: {tp:.2f} | {LOT:.2f} lot | ${abs(tp-entry)*LOT*CONTRACT:.2f} | {label} (score {strength})')
-    lines += [f'TOTAL LOT: {len(targets)*LOT:.2f}',f'RISK: ${risk:.2f} ({risk/BALANCE*100:.2f}%)',f'ALL TP TARGET: ${profit:.2f}',f'Weighted RR: 1:{rr:.2f}',f'Profit goal $1000: {"YES" if profit>=TARGET_PROFIT else "NO"}',f'H4/H1: {side}',f'EMA200: {e:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'LIQUIDITY SWEEP: {bool(sw)}',f'BOS: YES | CHOCH: {ch}',f'FVG: {r["fvg"]} | ORDER BLOCK: {r["ob"]}',f'SETUP SCORE: {score}/10','RETEST: NOT REQUIRED' if mode=='MOMENTUM BREAKOUT' else 'RETEST: YES','MOVE SL TO BE AFTER TP1 manually',local.strftime('%d.%m.%Y %H:%M')+' Астана',f'ID: {sid}','DEMO SIGNAL - Twelve Data','Check Vantage price and spread']
-    # Reserve before sending: avoids duplicate on ambiguous Telegram timeout.
-    state['active'].append(dict(side=side,sl=sl,remaining=[x[0] for x in targets],cursor=m5[-1]['t']+300,risk=risk)); state['signals']=(state['signals']+[sid]+([sweepid] if sweepid else []))[-500:]; state['last_signal_ts']=TS; save(); send('\n'.join(lines)); log('Signal sent '+sid)
+
+    if state["active"]:
+
+        log(
+            "Active model signal: "
+            "new entries blocked"
+        )
+
+        return
+
+    if TS-state.get(
+        "last_signal_ts", 0
+    ) < COOLDOWN:
+
+        log("Cooldown")
+        return
+
+    if not 0 <= age <= MAX_AGE:
+
+        log("Stale signal")
+        return
+
+    t4 = trend(h4)
+    t1 = trend(h1)
+
+    log(f"H4: {t4}")
+    log(f"H1: {t1}")
+
+    ssl = sweep(m15, "BUY")
+    bsl = sweep(m15, "SELL")
+
+    log(
+        "SSL sweep: "
+        + mark(bool(ssl))
+    )
+
+    log(
+        "BSL sweep: "
+        + mark(bool(bsl))
+    )
+
+    if not t4 or t1 != t4:
+
+        log("Waiting H4/H1")
+        return
+
+    e200 = ema(
+        [x["c"] for x in m5],
+        200
+    )
+
+    r1 = rsi(h1)
+    r15 = rsi(m15)
+    r5 = rsi(m5)
+
+    k5, d5 = stochastic(m5)
+    k15, d15 = stochastic(m15)
+
+    log(f"EMA200: {e200:.2f}")
+
+    log(
+        f"RSI H1/M15/M5: "
+        f"{r1:.1f}/{r15:.1f}/{r5:.1f}"
+    )
+
+    log(
+        f"STOCH M5: {k5:.1f}/{d5:.1f}"
+    )
+
+    log(
+        f"STOCH M15: {k15:.1f}/{d15:.1f}"
+    )
+
+    log(
+        f"ATR M15: {atr(m15):.2f}"
+    )
+
+    candidates = []
+
+    sides = [t4]
+
+    if ENABLE_LIQUIDITY_REVERSAL:
+
+        sides.append(
+            "SELL"
+            if t4 == "BUY"
+            else "BUY"
+        )
+
+    for side in sides:
+
+        buy = side == "BUY"
+
+        reversal = side != t4
+
+        swept = ssl if buy else bsl
+
+        eo = (
+            entry > e200
+            if buy else
+            entry < e200
+        )
+
+        ro = (
+            r1 > 50
+            if buy else
+            r1 < 50
+        )
+
+        r15o = (
+            45 <= r15 <= 75
+            if buy else
+            25 <= r15 <= 55
+        )
+
+        r5o = (
+            45 <= r5 <= 80
+            if buy else
+            20 <= r5 <= 55
+        )
+
+        st = (
+            k5 > d5 and k15 > d15
+            if buy else
+            k5 < d5 and k15 < d15
+        )
+
+        mo = (
+            50 <= r15 <= 75
+            and 55 <= r5 <= 70
+            if buy else
+            25 <= r15 <= 50
+            and 30 <= r5 <= 45
+        )
+
+        ch = (
+            choch(m15, side)
+            or choch(m5, side)
+        )
+
+        log(f"Analysis side: {side}")
+        log(f"CHOCH: {mark(ch)}")
+        log(f"EMA filter: {mark(eo)}")
+        log(f"Stochastic: {mark(st)}")
+
+        setups = []
+
+        if reversal:
+
+            if swept and ch and st:
+
+                result = setup(
+                    m5, side, swept
+                )
+
+                if result:
+
+                    setups.append((
+                        "LIQUIDITY REVERSAL",
+                        result
+                    ))
+
+        else:
+
+            if (
+                ENABLE_LIQUIDITY_SWEEP
+                and swept
+            ):
+
+                result = setup(
+                    m5, side, swept
+                )
+
+                if result:
+
+                    setups.append((
+                        "LIQUIDITY SWEEP",
+                        result
+                    ))
+
+            if (
+                ENABLE_TREND_CONTINUATION
+                and eo and ro and r15o
+            ):
+
+                result = setup(
+                    m5, side
+                )
+
+                if result:
+
+                    setups.append((
+                        "TREND CONTINUATION",
+                        result
+                    ))
+
+            if ENABLE_MOMENTUM_BREAKOUT:
+
+                result = momentum(
+                    m5,
+                    side,
+                    eo and ro and mo
+                )
+
+                if result:
+
+                    setups.append((
+                        "MOMENTUM BREAKOUT",
+                        result
+                    ))
+
+        targets = smart_targets(
+            entry, side,
+            m5, m15, h1, h4
+        )
+
+        log(
+            f"Targets found: {len(targets)}"
+        )
+
+        for i, target in enumerate(
+            targets, 1
+        ):
+
+            tp = target["price"]
+
+            profit = abs(
+                tp-entry
+            ) * LOT * CONTRACT
+
+            log(
+                f"TP{i}: {tp:.2f}"
+                f" | {target['label']}"
+                f" | Strength="
+                f"{target['strength']}"
+                f" | ${profit:.2f}"
+            )
+
+        if not setups:
+
+            log(
+                f"{side}: no strategy setup"
+            )
+
+        for mode, result in setups:
+
+            mom = (
+                mode == "MOMENTUM BREAKOUT"
+            )
+
+            score = 2 + sum([
+                eo,
+                ro,
+                r15o,
+                r5o,
+                st,
+                ch,
+                result["fvg"],
+                True if mom else result["ob"]
+            ])
+
+            if reversal:
+
+                score = 2 + sum([
+                    bool(swept),
+                    ch,
+                    st,
+                    r5o,
+                    result["fvg"],
+                    result["ob"],
+                    bool(targets),
+                    True
+                ])
+
+            log(f"{mode}: {score}/10")
+
+            if score < MIN_SCORE:
+
+                log("Rejected: score")
+                continue
+
+            sid = datetime.fromtimestamp(
+                m5[result["i"]]["t"],
+                timezone.utc
+            ).strftime(
+                "%Y%m%d%H%M"
+            ) + side
+
+            sweep_id = None
+
+            if mode in (
+                "LIQUIDITY SWEEP",
+                "LIQUIDITY REVERSAL"
+            ):
+
+                sweep_id = (
+                    datetime.fromtimestamp(
+                        swept["t"],
+                        timezone.utc
+                    ).strftime(
+                        "%Y%m%d%H%M"
+                    ) + side
+                )
+
+            if (
+                sid in state["signals"]
+                or sweep_id in state["signals"]
+            ):
+
+                log("Rejected: duplicate")
+                continue
+
+            if mode in (
+                "LIQUIDITY SWEEP",
+                "LIQUIDITY REVERSAL"
+            ):
+
+                structure = [
+                    swept
+                ] + m5[result["i"]:]
+
+            elif mom:
+
+                structure = m5[-3:]
+
+            else:
+
+                structure = m5[
+                    max(0, result["i"]-6):
+                ]
+
+            sl = smart_stop(
+                entry,
+                side,
+                structure,
+                m5,
+                m15
+            )
+
+            if sl is None:
+                continue
+
+            distance = abs(entry-sl)
+
+            lot = len(targets)*LOT
+
+            risk = round(
+                lot*distance*CONTRACT,
+                2
+            )
+
+            profit = sum(
+                abs(x["price"]-entry)
+                * LOT
+                * CONTRACT
+                for x in targets
+            )
+
+            if risk <= 0:
+
+                log("Rejected: no targets")
+                continue
+
+            rr = profit/risk
+
+            log(f"Risk: ${risk:.2f}")
+            log(f"Profit: ${profit:.2f}")
+            log(f"RR: 1:{rr:.2f}")
+
+            if risk > MAX_RISK:
+
+                log("Rejected: risk limit")
+                continue
+
+            if rr < MIN_RR:
+
+                log("Rejected: RR below 1.5")
+                continue
+
+            candidates.append({
+                "mode": mode,
+                "side": side,
+                "score": score,
+                "sl": sl,
+                "risk": risk,
+                "profit": profit,
+                "rr": rr,
+                "targets": targets,
+                "sid": sid,
+                "sweep_id": sweep_id,
+                "fvg": result["fvg"],
+                "ob": result["ob"],
+                "choch": ch,
+                "sweep": bool(swept)
+            })
+
+    if not candidates:
+
+        log("No valid setup")
+        return
+
+    best = max(
+        candidates,
+        key=lambda x: (
+            x["score"],
+            x["rr"]
+        )
+    )
+
+    side = best["side"]
+
+    icon = (
+        "🟢"
+        if side == "BUY"
+        else "🔴"
+    )
+
+    local = NOW + timedelta(hours=5)
+
+    lines = [
+        "🏆 " + VERSION,
+        "⚡ SMART MONEY PRO",
+        "",
+        f"{icon} {side} XAUUSD",
+        f"🚀 ENTRY: {entry:.2f}",
+        f"SL: {best['sl']:.2f}",
+        "",
+        "STRATEGY: " + best["mode"],
+        ""
+    ]
+
+    for i, target in enumerate(
+        best["targets"], 1
+    ):
+
+        tp = target["price"]
+
+        profit = abs(
+            tp-entry
+        ) * LOT * CONTRACT
+
+        lines.append(
+            f"TP{i}: {tp:.2f}"
+            f" | {LOT:.2f} lot"
+            f" | ${profit:.2f}"
+        )
+
+        lines.append(
+            f"{target['label']}"
+            f" | Strength: "
+            f"{target['strength']}"
+        )
+
+    lines += [
+        "",
+        f"TOTAL LOT: "
+        f"{len(best['targets'])*LOT:.2f}",
+
+        f"RISK: ${best['risk']:.2f}",
+
+        f"RISK %: "
+        f"{best['risk']/BALANCE*100:.2f}%",
+
+        f"ALL TP TARGET: "
+        f"${best['profit']:.2f}",
+
+        f"Weighted RR: "
+        f"1:{best['rr']:.2f}",
+
+        "",
+        f"H4/H1: {t4}/{t1}",
+        f"EMA200: {e200:.2f}",
+
+        f"RSI H1: {r1:.1f}",
+        f"RSI M15: {r15:.1f}",
+        f"RSI M5: {r5:.1f}",
+
+        f"STOCH M5: {k5:.1f}/{d5:.1f}",
+
+        f"STOCH M15: "
+        f"{k15:.1f}/{d15:.1f}",
+
+        f"BSL SWEEP: {mark(bool(bsl))}",
+        f"SSL SWEEP: {mark(bool(ssl))}",
+
+        "BOS: YES",
+
+        f"CHOCH: {mark(best['choch'])}",
+        f"FVG: {mark(best['fvg'])}",
+        f"ORDER BLOCK: {mark(best['ob'])}",
+
+        f"SETUP SCORE: {best['score']}/10",
+
+        "",
+        "SMART TARGETS: YES",
+        "STRUCTURE SL: YES",
+        "ANTI DUPLICATE: ON",
+        "",
+        "🛡 MOVE SL TO BE AFTER TP1",
+        "Перенести SL вручную",
+        "",
+        local.strftime("%d.%m.%Y %H:%M")
+        + " Астана",
+        f"ID: {best['sid']}",
+        "",
+        "DEMO SIGNAL - Twelve Data",
+        "Check Vantage price and spread"
+    ]
+
+    signal = {
+        "id": best["sid"],
+        "side": side,
+        "entry": entry,
+        "sl": best["sl"],
+        "initial_sl": best["sl"],
+        "risk": best["risk"],
+        "initial_count": len(
+            best["targets"]
+        ),
+        "remaining": [
+            x["price"]
+            for x in best["targets"]
+        ],
+        "cursor": (
+            int(TS)//300+1
+        )*300,
+        "hits": 0,
+        "be": False,
+        "uncertain": False,
+        "closed": False
+    }
+
+    # Save reservation before sending.
+    # Prevent repeated alerts after timeout.
+
+    state["active"].append(signal)
+
+    state["signals"].append(
+        best["sid"]
+    )
+
+    if best["sweep_id"]:
+
+        state["signals"].append(
+            best["sweep_id"]
+        )
+
+    state["signals"] = (
+        state["signals"][-500:]
+    )
+
+    state["last_signal_ts"] = TS
+
+    state["stats"]["signals"] += 1
+
+    save()
+
+    send("\n".join(lines))
+
+    log("Signal sent")
+
+
+# ==========================================
+# HEARTBEAT / STATISTICS
+# ==========================================
 
 def heartbeat():
-    hour=NOW.strftime('%Y-%m-%d-%H')
-    if state.get('heartbeat')!=hour:
-        send('\n'.join([VERSION,'Проверка работы',*report,f'API: {state.get("requests",0)}/{API_LIMIT}','DEMO SIGNALS'])); state['heartbeat']=hour; save()
-if __name__=='__main__':
-    try: main(); heartbeat()
+
+    hour = NOW.strftime(
+        "%Y-%m-%d-%H"
+    )
+
+    if state.get("heartbeat") == hour:
+        return
+
+    stats = state["stats"]
+
+    net = (
+        stats["profit"]
+        - stats["loss"]
+    )
+
+    local = NOW + timedelta(hours=5)
+
+    lines = [
+        VERSION,
+        "🟢 Проверка работы",
+        local.strftime("%d.%m.%Y %H:%M")
+        + " Астана",
+        "",
+        *report,
+        "",
+        "📊 MODEL STATISTICS",
+        f"Signals: {stats['signals']}",
+        f"Closed: {stats['closed']}",
+        f"TP hits: {stats['tp_hits']}",
+        f"SL hits: {stats['sl_hits']}",
+        f"BE hits: {stats['be_hits']}",
+        f"Uncertain: {stats['uncertain']}",
+        f"Gross profit: ${stats['profit']:.2f}",
+        f"Gross loss: ${stats['loss']:.2f}",
+        f"Model net: ${net:.2f}",
+        "",
+        f"API: {state.get('requests', 0)}"
+        f"/{API_LIMIT}",
+        "",
+        "DEMO SIGNALS",
+        "Statistics are simulated"
+    ]
+
+    send("\n".join(lines))
+
+    state["heartbeat"] = hour
+
+    save()
+
+
+# ==========================================
+# START / ERROR HANDLING
+# ==========================================
+
+if __name__ == "__main__":
+
+    try:
+
+        main()
+        heartbeat()
+
     except Exception as exc:
-        print('BOT ERROR:',type(exc).__name__)
-        hour=NOW.strftime('%Y-%m-%d-%H')
-        if state.get('error_hour')!=hour:
-            try: send('⚠️ '+VERSION+'\nОшибка анализа рынка\n'+type(exc).__name__+'\nПроверь GitHub Actions'); state['error_hour']=hour
-            except Exception: print('Telegram notification failed')
-        raise RuntimeError('Bot execution failed') from None
-    finally: save()
+
+        error = type(exc).__name__
+
+        print("BOT ERROR:", error)
+
+        if isinstance(exc, RuntimeError):
+            print("DETAIL:", str(exc))
+
+        hour = NOW.strftime(
+            "%Y-%m-%d-%H"
+        )
+
+        if state.get("error_hour") != hour:
+
+            try:
+
+                send(
+                    "⚠️ " + VERSION
+                    + "\nОшибка анализа рынка\n"
+                    + error
+                    + "\nПроверь GitHub Actions"
+                )
+
+                state["error_hour"] = hour
+
+            except Exception:
+
+                print(
+                    "Telegram notification failed"
+                )
+
+        raise RuntimeError(
+            "Bot execution failed"
+        ) from None
+
+    finally:
+
+        save()
