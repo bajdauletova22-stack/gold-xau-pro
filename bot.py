@@ -3,7 +3,7 @@ from itertools import combinations
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-VERSION='GOLD XAU PRO V10.7 TREND PULLBACK'
+VERSION='GOLD XAU PRO V10.8 LEVEL RECLAIM'
 BALANCE, CONTRACT, LOT=2000,100,.03
 MAX_RISK=375
 MIN_TARGET_PROFIT,MAX_TARGET_PROFIT,TARGET_PROFIT=500,700,600
@@ -17,6 +17,7 @@ ENABLE_LIQUIDITY_REVERSAL=ENABLE_BREAKEVEN=True
 ENABLE_TREND_PULLBACK=True
 PULLBACK_MAX_MINUTES=60
 PULLBACK_TOLERANCE_ATR=.25
+ENABLE_LEVEL_RECLAIM=True
 ENABLE_EARLY_MOMENTUM=True
 ENABLE_COUNTER_TREND_MOMENTUM=True
 COUNTER_MAX_RISK=60
@@ -217,11 +218,23 @@ def trend_pullback(rows,side,change,st,r5o):
     touch=b['l']<=level+tol and b['h']>=level-tol
     reaction=(b['c']>level and b['c']>b['o']) if buy else (b['c']<level and b['c']<b['o'])
     distance=abs(b['c']-level)<=a
-    intact=not any(x['c']<level-tol if buy else x['c']>level+tol for x in prior)
+    direction=1 if buy else -1
+    violations=[j for j,x in enumerate(prior) if (x['c']-level)*direction < -tol]
+    intact=not violations
     checks={'Departure':departed,'Retest':touch,'Reaction':reaction,'Entry distance':distance,'Level intact':intact}
     for k,v in checks.items(): log(f'Pullback {k}: {mark(v)}')
-    if not all(checks.values()): return None
-    return dict(i=i,fvg=False,ob=False,pullback_level=level)
+    if all(checks.values()):
+        return dict(i=i,fvg=False,ob=False,pullback_level=level,reclaimed=False)
+    if not ENABLE_LEVEL_RECLAIM or intact: return None
+    # A new close beyond tolerance must follow the LAST invalidation.
+    # The current retest candle must be separate from that recovery candle.
+    after=prior[violations[-1]+1:]
+    recovered=next((x for x in after if (x['c']-level)*direction>tol),None)
+    reclaim_checks={'Recovery close':bool(recovered),'Separate retest':bool(recovered and touch and b['t']>recovered['t']), 'Reaction':reaction,'Entry distance':distance,'Level restored':bool(recovered and all((x['c']-level)*direction>=-tol for x in after if x['t']>=recovered['t']))}
+    for k,v in reclaim_checks.items(): log(f'Level Reclaim {k}: {mark(v)}')
+    if not all(reclaim_checks.values()): return None
+    log('Level Reclaim: YES')
+    return dict(i=i,fvg=False,ob=False,pullback_level=level,reclaimed=True)
 
 def smart_stop(entry,side,structure,m5,m15,h1):
     a5,a15=atr(m5),atr(m15); buy=side=='BUY'
@@ -359,7 +372,7 @@ def main():
                 if result: setups.append(('COUNTER TREND MOMENTUM',result))
         if not reversal and ENABLE_TREND_PULLBACK:
             result=trend_pullback(m5,side,change,st,r5o)
-            if result: setups.append(('TREND PULLBACK',result))
+            if result: setups.append(('LEVEL RECLAIM' if result.get('reclaimed') else 'TREND PULLBACK',result))
         if not setups: log(f'{side}: no strategy setup'); continue
         targets=smart_targets(entry,side,m5,m15,h1,h4)
         if len(targets)!=MAX_TARGETS: continue
@@ -368,7 +381,7 @@ def main():
             if reversal: score=2+sum([bool(swept),ch,st,r5o,result['fvg'],result['ob'],bool(targets),True])
             if mode=='EARLY MOMENTUM': score=5+sum([fresh_ch,st,r5o,eo,result['fvg']])
             if mode=='COUNTER TREND MOMENTUM': score=4+sum([fresh_ch,st,eo,ro,mo,result['fvg']])
-            if mode=='TREND PULLBACK': score=7+sum([eo,ro,r15o])
+            if mode in ('TREND PULLBACK','LEVEL RECLAIM'): score=7+sum([eo,ro,r15o])
             log(f'{mode}: {score}/10')
             if score<MIN_SCORE: log('Rejected: score'); continue
             sid=datetime.fromtimestamp(m5[result['i']]['t'],timezone.utc).strftime('%Y%m%d%H%M')+side; sweep_id=datetime.fromtimestamp(swept['t'],timezone.utc).strftime('%Y%m%d%H%M')+side if mode in ('LIQUIDITY SWEEP','LIQUIDITY REVERSAL') else None
@@ -382,13 +395,13 @@ def main():
                 continue
             rr=profit/risk; log(f'Risk: ${risk:.2f} | Profit: ${profit:.2f} | RR: 1:{rr:.2f}')
             if rr<MIN_RR: log('Rejected: RR below 1.5'); continue
-            candidates.append(dict(mode=mode,side=side,score=score,sl=sl,risk=risk,profit=profit,rr=rr,targets=targets,sid=sid,sweep_id=sweep_id,fvg=result['fvg'],ob=result['ob'],choch=ch,bos=mode!='TREND PULLBACK'))
+            candidates.append(dict(mode=mode,side=side,score=score,sl=sl,risk=risk,profit=profit,rr=rr,targets=targets,sid=sid,sweep_id=sweep_id,fvg=result['fvg'],ob=result['ob'],choch=ch,bos=mode not in ('TREND PULLBACK','LEVEL RECLAIM')))
     if not candidates: log('No valid setup'); return
     best=max(candidates,key=lambda x:(x['score'],x['rr'])); side=best['side']; current_ts=datetime.now(timezone.utc).timestamp()
     if current_ts-m5[-1]['t']-300>MAX_AGE: log('Rejected: signal expired'); return
     lines=['🏆 '+VERSION,'⚡ SMART MONEY PRO','',('🟢' if side=='BUY' else '🔴')+' '+side+' XAUUSD',f'🚀 ENTRY: {entry:.2f}',f"SL: {best['sl']:.2f}",'','STRATEGY: '+best['mode'],'']
     for i,t in enumerate(best['targets'],1): lines.extend([f"TP{i}: {t['price']:.2f} | {LOT:.2f} lot | ${t['profit']:.2f}",f"{t['label']} | Strength: {t['strength']}"])
-    lines.extend(['',f'TOTAL LOT: {MAX_TARGETS*LOT:.2f}',f"🔴 RISK: ${best['risk']:.2f}",f"RISK %: {best['risk']/BALANCE*100:.2f}%",f"🟢 ALL TP TARGET: ${best['profit']:.2f}",f"Weighted RR: 1:{best['rr']:.2f}",'',f'H4/H1: {t4}/{t1}',f'EMA200: {e200:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'BSL SWEEP: {mark(bsl)}',f'SSL SWEEP: {mark(ssl)}',('BOS: YES' if best['bos'] else 'NEW BOS: NOT REQUIRED'),f"CHOCH: {mark(best['choch'])}",f"FVG: {mark(best['fvg'])}",f"ORDER BLOCK: {mark(best['ob'])}",f"SETUP SCORE: {best['score']}/10",'','SMART TARGETS: YES','STRUCTURE SL: YES','PROFIT FILTER: $500-$700','ANTI DUPLICATE: ON','','📋 ПРИЧИНА ВХОДА:',{'TREND PULLBACK':'Ретест уровня CHOCH по тренду, направленная свеча и Stochastic. Новый BOS не требуется.','LIQUIDITY SWEEP':'Снятие ликвидности, BOS и ретест.','TREND CONTINUATION':'Продолжение тренда после ретеста.','MOMENTUM BREAKOUT':'Импульсный пробой структуры.','EARLY MOMENTUM':'Ранний импульс по тренду: свежий CHOCH, Stochastic и BOS.','COUNTER TREND MOMENTUM':'Импульс против тренда H4/H1 с отдельным лимитом риска.','LIQUIDITY REVERSAL':'Снятие ликвидности, CHOCH, BOS и ретест.'}[best['mode']],'SL за структурой с запасом ATR. TP по историческим уровням.',''])
+    lines.extend(['',f'TOTAL LOT: {MAX_TARGETS*LOT:.2f}',f"🔴 RISK: ${best['risk']:.2f}",f"RISK %: {best['risk']/BALANCE*100:.2f}%",f"🟢 ALL TP TARGET: ${best['profit']:.2f}",f"Weighted RR: 1:{best['rr']:.2f}",'',f'H4/H1: {t4}/{t1}',f'EMA200: {e200:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'BSL SWEEP: {mark(bsl)}',f'SSL SWEEP: {mark(ssl)}',('BOS: YES' if best['bos'] else 'NEW BOS: NOT REQUIRED'),f"CHOCH: {mark(best['choch'])}",f"FVG: {mark(best['fvg'])}",f"ORDER BLOCK: {mark(best['ob'])}",f"SETUP SCORE: {best['score']}/10",'','SMART TARGETS: YES','STRUCTURE SL: YES','PROFIT FILTER: $500-$700','ANTI DUPLICATE: ON','','📋 ПРИЧИНА ВХОДА:',{'LEVEL RECLAIM':'Восстановление уровня CHOCH после нарушения, отдельный ретест и реакция по тренду.','TREND PULLBACK':'Ретест уровня CHOCH по тренду, направленная свеча и Stochastic. Новый BOS не требуется.','LIQUIDITY SWEEP':'Снятие ликвидности, BOS и ретест.','TREND CONTINUATION':'Продолжение тренда после ретеста.','MOMENTUM BREAKOUT':'Импульсный пробой структуры.','EARLY MOMENTUM':'Ранний импульс по тренду: свежий CHOCH, Stochastic и BOS.','COUNTER TREND MOMENTUM':'Импульс против тренда H4/H1 с отдельным лимитом риска.','LIQUIDITY REVERSAL':'Снятие ликвидности, CHOCH, BOS и ретест.'}[best['mode']],'SL за структурой с запасом ATR. TP по историческим уровням.',''])
     if ENABLE_BREAKEVEN: lines.extend(['🛡 После TP1 перенести SL в безубыток.','Перенести SL вручную в MT5.',''])
     lines.extend([(NOW+timedelta(hours=5)).strftime('%d.%m.%Y %H:%M')+' Астана','ID: '+best['sid'],'','DEMO SIGNAL - Twelve Data','Проверь цену и спред Vantage.','Прибыль и риск расчетные.'])
     signal=dict(id=best['sid'],side=side,entry=entry,sl=best['sl'],initial_sl=best['sl'],risk=best['risk'],initial_count=len(best['targets']),remaining=[x['price'] for x in best['targets']],cursor=(int(current_ts)//300+1)*300,hits=0,be=False,uncertain=False,closed=False); state['active'].append(signal); state['signals'].append(best['sid'])
