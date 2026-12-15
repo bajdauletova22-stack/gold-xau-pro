@@ -3,9 +3,11 @@ from itertools import combinations
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-VERSION='GOLD XAU PRO V10.8 LEVEL RECLAIM'
+VERSION='GOLD XAU PRO V10.9 MULTI SIGNAL BE UNLOCK'
 BALANCE, CONTRACT, LOT=2000,100,.03
 MAX_RISK=375
+MAX_TOTAL_RISK=375
+MAX_ACTIVE_SIGNALS=3
 MIN_TARGET_PROFIT,MAX_TARGET_PROFIT,TARGET_PROFIT=500,700,600
 MIN_SCORE,MAX_TARGETS,MIN_RR=7,5,1.5
 API_LIMIT,COOLDOWN,MAX_AGE=800,1800,300
@@ -323,11 +325,33 @@ def reconcile(m5):
             s['cursor']=b['t']+300
             if not s['remaining']: finish_signal(s,'UNCERTAIN' if s.get('uncertain') else 'ALL TP'); break
     state['active']=[s for s in state['active'] if not s.get('closed')]; save()
+def active_risk():
+    total=0.0
+    for s in state['active']:
+        if s.get('closed'): continue
+        direction=1 if s['side']=='BUY' else -1
+        total+=max(0,(s['entry']-s['sl'])*direction)*len(s['remaining'])*LOT*CONTRACT
+    return total
+
+def entry_gate():
+    active=[s for s in state['active'] if not s.get('closed')]
+    if any(s.get('uncertain') or s.get('delivery_uncertain') for s in active):
+        return 'Uncertain active signal: new entries blocked'
+    if any(not s.get('be') or s.get('hits',0)<1 or (s['sl']<s['entry'] if s['side']=='BUY' else s['sl']>s['entry']) for s in active):
+        return 'Active signal not protected by BE: new entries blocked'
+    if len(active)>=MAX_ACTIVE_SIGNALS: return 'Active signal limit reached'
+    if active_risk()>=MAX_TOTAL_RISK: return 'Total model risk limit reached'
+    return None
+
 def main():
     broker=NOW+timedelta(hours=2); minutes=broker.hour*60+broker.minute
     if broker.weekday()>=5 or not 61<=minutes<(1437 if broker.weekday()==4 else 1438): log('Market closed'); return
     m5=candles('5min',5); reconcile(m5)
-    if state['active']: log('Active model signal: new entries blocked'); return
+    log(f"Active model signals: {len(state['active'])}/{MAX_ACTIVE_SIGNALS}")
+    log(f'Total open model risk: ${active_risk():.2f}/${MAX_TOTAL_RISK}')
+    blocked=entry_gate()
+    if blocked: log(blocked); return
+    if state['active']: log('Breakeven unlock: YES - searching new setups')
     if TS-state.get('last_signal_ts',0)<COOLDOWN: log('Cooldown'); return
     entry=round(m5[-1]['c'],2); age=TS-m5[-1]['t']-300; log('Market data OK'); log(f'XAUUSD: {entry:.2f}'); log(f'Data age: {age:.0f}s')
     if not 0<=age<=MAX_AGE: log('Stale signal'); return
@@ -390,6 +414,8 @@ def main():
             if sl is None: continue
             risk=round(len(targets)*LOT*abs(entry-sl)*CONTRACT,2); profit=round(sum(x['profit'] for x in targets),2)
             if not 0<risk<=MAX_RISK or not MIN_TARGET_PROFIT<=profit<=MAX_TARGET_PROFIT: continue
+            if active_risk()+risk>MAX_TOTAL_RISK:
+                log('Rejected: total model risk limit'); continue
             if mode=='COUNTER TREND MOMENTUM' and risk>COUNTER_MAX_RISK:
                 log(f'Rejected: counter risk ${risk:.2f} exceeds ${COUNTER_MAX_RISK}')
                 continue
@@ -402,6 +428,7 @@ def main():
     lines=['🏆 '+VERSION,'⚡ SMART MONEY PRO','',('🟢' if side=='BUY' else '🔴')+' '+side+' XAUUSD',f'🚀 ENTRY: {entry:.2f}',f"SL: {best['sl']:.2f}",'','STRATEGY: '+best['mode'],'']
     for i,t in enumerate(best['targets'],1): lines.extend([f"TP{i}: {t['price']:.2f} | {LOT:.2f} lot | ${t['profit']:.2f}",f"{t['label']} | Strength: {t['strength']}"])
     lines.extend(['',f'TOTAL LOT: {MAX_TARGETS*LOT:.2f}',f"🔴 RISK: ${best['risk']:.2f}",f"RISK %: {best['risk']/BALANCE*100:.2f}%",f"🟢 ALL TP TARGET: ${best['profit']:.2f}",f"Weighted RR: 1:{best['rr']:.2f}",'',f'H4/H1: {t4}/{t1}',f'EMA200: {e200:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'BSL SWEEP: {mark(bsl)}',f'SSL SWEEP: {mark(ssl)}',('BOS: YES' if best['bos'] else 'NEW BOS: NOT REQUIRED'),f"CHOCH: {mark(best['choch'])}",f"FVG: {mark(best['fvg'])}",f"ORDER BLOCK: {mark(best['ob'])}",f"SETUP SCORE: {best['score']}/10",'','SMART TARGETS: YES','STRUCTURE SL: YES','PROFIT FILTER: $500-$700','ANTI DUPLICATE: ON','','📋 ПРИЧИНА ВХОДА:',{'LEVEL RECLAIM':'Восстановление уровня CHOCH после нарушения, отдельный ретест и реакция по тренду.','TREND PULLBACK':'Ретест уровня CHOCH по тренду, направленная свеча и Stochastic. Новый BOS не требуется.','LIQUIDITY SWEEP':'Снятие ликвидности, BOS и ретест.','TREND CONTINUATION':'Продолжение тренда после ретеста.','MOMENTUM BREAKOUT':'Импульсный пробой структуры.','EARLY MOMENTUM':'Ранний импульс по тренду: свежий CHOCH, Stochastic и BOS.','COUNTER TREND MOMENTUM':'Импульс против тренда H4/H1 с отдельным лимитом риска.','LIQUIDITY REVERSAL':'Снятие ликвидности, CHOCH, BOS и ретест.'}[best['mode']],'SL за структурой с запасом ATR. TP по историческим уровням.',''])
+    lines.extend([f"Active model signals after entry: {len(state['active'])+1}/{MAX_ACTIVE_SIGNALS}",f"Total model risk after entry: ${active_risk()+best['risk']:.2f}",'BE unlock is model only; verify actual MT5 stops.',''])
     if ENABLE_BREAKEVEN: lines.extend(['🛡 После TP1 перенести SL в безубыток.','Перенести SL вручную в MT5.',''])
     lines.extend([(NOW+timedelta(hours=5)).strftime('%d.%m.%Y %H:%M')+' Астана','ID: '+best['sid'],'','DEMO SIGNAL - Twelve Data','Проверь цену и спред Vantage.','Прибыль и риск расчетные.'])
     signal=dict(id=best['sid'],side=side,entry=entry,sl=best['sl'],initial_sl=best['sl'],risk=best['risk'],initial_count=len(best['targets']),remaining=[x['price'] for x in best['targets']],cursor=(int(current_ts)//300+1)*300,hits=0,be=False,uncertain=False,closed=False); state['active'].append(signal); state['signals'].append(best['sid'])
