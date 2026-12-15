@@ -3,7 +3,7 @@ from itertools import combinations
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-VERSION='GOLD XAU PRO V10.5 SMART MONEY PRO'
+VERSION='GOLD XAU PRO V10.6 IMPULSE MEMORY'
 BALANCE, CONTRACT, LOT=2000,100,.03
 MAX_RISK=375
 MIN_TARGET_PROFIT,MAX_TARGET_PROFIT,TARGET_PROFIT=500,700,600
@@ -18,6 +18,7 @@ ENABLE_EARLY_MOMENTUM=True
 ENABLE_COUNTER_TREND_MOMENTUM=True
 COUNTER_MAX_RISK=60
 EARLY_CHOCH_MINUTES=30
+IMPULSE_MEMORY_MINUTES=15
 ENABLE_EQH_EQL=ENABLE_HTF_LIQUIDITY=ENABLE_SESSION_LIQUIDITY=True
 NOW=datetime.now(timezone.utc); TS=NOW.timestamp(); STATE=Path('signal_state.json'); report=[]
 try: state=json.loads(STATE.read_text())
@@ -152,12 +153,55 @@ def setup(rows,side,swept=None,change=None):
             if (x['c']<x['o'] if buy else x['c']>x['o']): ob=retest(rows,i,x['l'],x['h'],side); break
         if fvg or ob: return dict(i=i,fvg=fvg,ob=ob)
     log(f'{side}: BOS/RETEST not confirmed'); return None
-def momentum(rows,side,filters_ok):
-    i=len(rows)-1; b=rows[i]; a=atr(rows[:-1]); buy=side=='BUY'; body=abs(b['c']-b['o']); rng=b['h']-b['l']; h,l=swings(rows[max(0,i-60):i]); levels=h if buy else l
-    if a<=0 or not levels: return None
-    level=levels[-1]['price']; dist=b['c']-level if buy else level-b['c']; checks={'Filters':filters_ok,'BOS':bos(rows,i,side),'Direction':b['c']>b['o'] if buy else b['c']<b['o'],'Impulse ATR':1<=body/a<=2.5,'Body ratio':rng>0 and body/rng>=.70,'Breakout distance':0<dist<=1.5*a}
+def impulse_at(rows,i,side):
+    b=rows[i]; a=atr(rows[:i]); buy=side=='BUY'
+    body=abs(b['c']-b['o']); rng=b['h']-b['l']
+    h,l=swings(rows[max(0,i-60):i]); levels=h if buy else l
+    if a<=0 or not levels: return None,{}
+    level=levels[-1]['price']; dist=(b['c']-level)*(1 if buy else -1)
+    checks={'BOS':bos(rows,i,side),'Direction':b['c']>b['o'] if buy else b['c']<b['o'],'Impulse ATR':1<=body/a<=2.5,'Body ratio':rng>0 and body/rng>=.70,'Breakout distance':0<dist<=1.5*a}
+    event=dict(t=b['t'],level=level,atr=a,high=b['h'],low=b['l'],close=b['c'])
+    return (event if all(checks.values()) else None),checks
+
+def momentum(rows,side,filters_ok,change=None):
+    # Reconstruct from closed candles, including runs missed by the scheduler.
+    memory=state.setdefault('impulse_memory',{})
+    last=len(rows)-1; buy=side=='BUY'; direction=1 if buy else -1
+    event,checks=impulse_at(rows,last,side)
+    log(f'Momentum Filters: {mark(filters_ok)}')
     for k,v in checks.items(): log(f'Momentum {k}: {mark(v)}')
-    return dict(i=i,fvg=b['l']>rows[i-2]['h'] if buy else b['h']<rows[i-2]['l'],ob=False) if all(checks.values()) else None
+    for i in range(last,max(60,last-4),-1):
+        age=TS-rows[i]['t']-300
+        if not 0<=age<=IMPULSE_MEMORY_MINUTES*60: continue
+        candidate,_=impulse_at(rows,i,side)
+        if candidate:
+            old=memory.get(side)
+            if not old or candidate['t']>=old['t']: memory[side]=candidate
+            break
+    event=memory.get(side)
+    if not event: log('Impulse memory: NO'); return None
+    age=TS-event['t']-300
+    indices=[i for i,b in enumerate(rows) if b['t']==event['t']]
+    if not 0<=age<=IMPULSE_MEMORY_MINUTES*60 or not indices:
+        memory.pop(side,None); log('Impulse memory: expired'); return None
+    i=indices[0]; future=rows[i+1:]; b=rows[-1]; level=event['level']; a=event['atr']
+    if any((x['c']-level)*direction<=0 or (x['l']<=event['low'] if buy else x['h']>=event['high']) for x in future):
+        memory.pop(side,None); log('Impulse memory: invalidated'); return None
+    log(f'Impulse memory: YES | Age: {age/60:.1f} min | BOS level: {level:.2f}')
+    if not filters_ok: return None
+    if change and event['t']+300<change['time']: log('Impulse rejected: before CHOCH'); return None
+    if not 0<(b['c']-level)*direction<=1.5*a or (b['c']-event['close'])*direction>a:
+        log('Impulse rejected: entry distance'); return None
+    if i!=last:
+        # Require a fresh directional close after retesting the broken level,
+        # or a fresh close beyond the original impulse close.
+        directional=(b['c']-b['o'])*direction>0
+        touched=b['l']<=level+.25*a if buy else b['h']>=level-.25*a
+        confirmed=directional and (touched or (b['c']-event['close'])*direction>0)
+        log(f'Impulse memory confirmation: {mark(confirmed)}')
+        if not confirmed: return None
+    original=rows[i]
+    return dict(i=i,fvg=original['l']>rows[i-2]['h'] if buy else original['h']<rows[i-2]['l'],ob=False)
 def smart_stop(entry,side,structure,m5,m15,h1):
     a5,a15=atr(m5),atr(m15); buy=side=='BUY'
     if min(a5,a15)<=0: return None
@@ -284,13 +328,13 @@ def main():
             early_ok=fresh_ch and st and r5o
             log(f'Early Momentum filters: CHOCH={mark(fresh_ch)} Stoch={mark(st)} RSI M5={mark(r5o)}')
             if early_ok:
-                result=momentum(m5,side,True)
+                result=momentum(m5,side,True,change)
                 if result: setups.append(('EARLY MOMENTUM',result))
         if reversal and ENABLE_COUNTER_TREND_MOMENTUM and t4 and t1 and t4==t1 and t4!=side:
             counter_ok=fresh_ch and st and eo and ro and mo
             log(f'Counter Momentum filters: CHOCH={mark(fresh_ch)} Stoch={mark(st)} EMA={mark(eo)} RSI H1={mark(ro)} RSI impulse={mark(mo)}')
             if counter_ok:
-                result=momentum(m5,side,True)
+                result=momentum(m5,side,True,change)
                 if result: setups.append(('COUNTER TREND MOMENTUM',result))
         if not setups: log(f'{side}: no strategy setup'); continue
         targets=smart_targets(entry,side,m5,m15,h1,h4)
@@ -304,7 +348,7 @@ def main():
             if score<MIN_SCORE: log('Rejected: score'); continue
             sid=datetime.fromtimestamp(m5[result['i']]['t'],timezone.utc).strftime('%Y%m%d%H%M')+side; sweep_id=datetime.fromtimestamp(swept['t'],timezone.utc).strftime('%Y%m%d%H%M')+side if mode in ('LIQUIDITY SWEEP','LIQUIDITY REVERSAL') else None
             if sid in state['signals'] or sweep_id in state['signals']: log('Rejected: duplicate'); continue
-            structure=[swept]+m5[result['i']:] if sweep_id else m5[-3:] if mom else m5[max(0,result['i']-6):]; sl=smart_stop(entry,side,structure,m5,m15,h1)
+            structure=[swept]+m5[result['i']:] if sweep_id else m5[min(result['i'],len(m5)-3):] if mom else m5[max(0,result['i']-6):]; sl=smart_stop(entry,side,structure,m5,m15,h1)
             if sl is None: continue
             risk=round(len(targets)*LOT*abs(entry-sl)*CONTRACT,2); profit=round(sum(x['profit'] for x in targets),2)
             if not 0<risk<=MAX_RISK or not MIN_TARGET_PROFIT<=profit<=MAX_TARGET_PROFIT: continue
