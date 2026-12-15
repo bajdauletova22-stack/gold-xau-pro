@@ -3,7 +3,7 @@ from itertools import combinations
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
-VERSION='GOLD XAU PRO V10.4 SMART MONEY PRO'
+VERSION='GOLD XAU PRO V10.5 SMART MONEY PRO'
 BALANCE, CONTRACT, LOT=2000,100,.03
 MAX_RISK=375
 MIN_TARGET_PROFIT,MAX_TARGET_PROFIT,TARGET_PROFIT=500,700,600
@@ -14,6 +14,10 @@ SWEEP_MEMORY,CHOCH_MEMORY,RETEST_LOOKBACK=180,120,24
 EQ_TOLERANCE_ATR=.15
 ENABLE_LIQUIDITY_SWEEP=ENABLE_TREND_CONTINUATION=ENABLE_MOMENTUM_BREAKOUT=True
 ENABLE_LIQUIDITY_REVERSAL=ENABLE_BREAKEVEN=True
+ENABLE_EARLY_MOMENTUM=True
+ENABLE_COUNTER_TREND_MOMENTUM=True
+COUNTER_MAX_RISK=60
+EARLY_CHOCH_MINUTES=30
 ENABLE_EQH_EQL=ENABLE_HTF_LIQUIDITY=ENABLE_SESSION_LIQUIDITY=True
 NOW=datetime.now(timezone.utc); TS=NOW.timestamp(); STATE=Path('signal_state.json'); report=[]
 try: state=json.loads(STATE.read_text())
@@ -274,12 +278,28 @@ def main():
             if ENABLE_MOMENTUM_BREAKOUT:
                 result=momentum(m5,side,eo and ro and mo)
                 if result: setups.append(('MOMENTUM BREAKOUT',result))
+        # Experimental momentum variants, using closed candles only.
+        fresh_ch=bool(change and 0<=TS-change['time']<=EARLY_CHOCH_MINUTES*60)
+        if not reversal and ENABLE_EARLY_MOMENTUM:
+            early_ok=fresh_ch and st and r5o
+            log(f'Early Momentum filters: CHOCH={mark(fresh_ch)} Stoch={mark(st)} RSI M5={mark(r5o)}')
+            if early_ok:
+                result=momentum(m5,side,True)
+                if result: setups.append(('EARLY MOMENTUM',result))
+        if reversal and ENABLE_COUNTER_TREND_MOMENTUM and t4 and t1 and t4==t1 and t4!=side:
+            counter_ok=fresh_ch and st and eo and ro and mo
+            log(f'Counter Momentum filters: CHOCH={mark(fresh_ch)} Stoch={mark(st)} EMA={mark(eo)} RSI H1={mark(ro)} RSI impulse={mark(mo)}')
+            if counter_ok:
+                result=momentum(m5,side,True)
+                if result: setups.append(('COUNTER TREND MOMENTUM',result))
         if not setups: log(f'{side}: no strategy setup'); continue
         targets=smart_targets(entry,side,m5,m15,h1,h4)
         if len(targets)!=MAX_TARGETS: continue
         for mode,result in setups:
-            mom=mode=='MOMENTUM BREAKOUT'; score=2+sum([eo,ro,r15o,r5o,st,ch,result['fvg'],True if mom else result['ob']])
+            mom=mode in ('MOMENTUM BREAKOUT','EARLY MOMENTUM','COUNTER TREND MOMENTUM'); score=2+sum([eo,ro,r15o,r5o,st,ch,result['fvg'],True if mom else result['ob']])
             if reversal: score=2+sum([bool(swept),ch,st,r5o,result['fvg'],result['ob'],bool(targets),True])
+            if mode=='EARLY MOMENTUM': score=5+sum([fresh_ch,st,r5o,eo,result['fvg']])
+            if mode=='COUNTER TREND MOMENTUM': score=4+sum([fresh_ch,st,eo,ro,mo,result['fvg']])
             log(f'{mode}: {score}/10')
             if score<MIN_SCORE: log('Rejected: score'); continue
             sid=datetime.fromtimestamp(m5[result['i']]['t'],timezone.utc).strftime('%Y%m%d%H%M')+side; sweep_id=datetime.fromtimestamp(swept['t'],timezone.utc).strftime('%Y%m%d%H%M')+side if mode in ('LIQUIDITY SWEEP','LIQUIDITY REVERSAL') else None
@@ -288,6 +308,9 @@ def main():
             if sl is None: continue
             risk=round(len(targets)*LOT*abs(entry-sl)*CONTRACT,2); profit=round(sum(x['profit'] for x in targets),2)
             if not 0<risk<=MAX_RISK or not MIN_TARGET_PROFIT<=profit<=MAX_TARGET_PROFIT: continue
+            if mode=='COUNTER TREND MOMENTUM' and risk>COUNTER_MAX_RISK:
+                log(f'Rejected: counter risk ${risk:.2f} exceeds ${COUNTER_MAX_RISK}')
+                continue
             rr=profit/risk; log(f'Risk: ${risk:.2f} | Profit: ${profit:.2f} | RR: 1:{rr:.2f}')
             if rr<MIN_RR: log('Rejected: RR below 1.5'); continue
             candidates.append(dict(mode=mode,side=side,score=score,sl=sl,risk=risk,profit=profit,rr=rr,targets=targets,sid=sid,sweep_id=sweep_id,fvg=result['fvg'],ob=result['ob'],choch=ch))
@@ -296,7 +319,7 @@ def main():
     if current_ts-m5[-1]['t']-300>MAX_AGE: log('Rejected: signal expired'); return
     lines=['🏆 '+VERSION,'⚡ SMART MONEY PRO','',('🟢' if side=='BUY' else '🔴')+' '+side+' XAUUSD',f'🚀 ENTRY: {entry:.2f}',f"SL: {best['sl']:.2f}",'','STRATEGY: '+best['mode'],'']
     for i,t in enumerate(best['targets'],1): lines.extend([f"TP{i}: {t['price']:.2f} | {LOT:.2f} lot | ${t['profit']:.2f}",f"{t['label']} | Strength: {t['strength']}"])
-    lines.extend(['',f'TOTAL LOT: {MAX_TARGETS*LOT:.2f}',f"🔴 RISK: ${best['risk']:.2f}",f"RISK %: {best['risk']/BALANCE*100:.2f}%",f"🟢 ALL TP TARGET: ${best['profit']:.2f}",f"Weighted RR: 1:{best['rr']:.2f}",'',f'H4/H1: {t4}/{t1}',f'EMA200: {e200:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'BSL SWEEP: {mark(bsl)}',f'SSL SWEEP: {mark(ssl)}','BOS: YES',f"CHOCH: {mark(best['choch'])}",f"FVG: {mark(best['fvg'])}",f"ORDER BLOCK: {mark(best['ob'])}",f"SETUP SCORE: {best['score']}/10",'','SMART TARGETS: YES','STRUCTURE SL: YES','PROFIT FILTER: $500-$700','ANTI DUPLICATE: ON','','📋 ПРИЧИНА ВХОДА:',{'LIQUIDITY SWEEP':'Снятие ликвидности, BOS и ретест.','TREND CONTINUATION':'Продолжение тренда после ретеста.','MOMENTUM BREAKOUT':'Импульсный пробой структуры.','LIQUIDITY REVERSAL':'Снятие ликвидности, CHOCH, BOS и ретест.'}[best['mode']],'SL за структурой с запасом ATR. TP по историческим уровням.',''])
+    lines.extend(['',f'TOTAL LOT: {MAX_TARGETS*LOT:.2f}',f"🔴 RISK: ${best['risk']:.2f}",f"RISK %: {best['risk']/BALANCE*100:.2f}%",f"🟢 ALL TP TARGET: ${best['profit']:.2f}",f"Weighted RR: 1:{best['rr']:.2f}",'',f'H4/H1: {t4}/{t1}',f'EMA200: {e200:.2f}',f'RSI H1/M15/M5: {r1:.1f}/{r15:.1f}/{r5:.1f}',f'STOCH M5: {k5:.1f}/{d5:.1f}',f'STOCH M15: {k15:.1f}/{d15:.1f}',f'BSL SWEEP: {mark(bsl)}',f'SSL SWEEP: {mark(ssl)}','BOS: YES',f"CHOCH: {mark(best['choch'])}",f"FVG: {mark(best['fvg'])}",f"ORDER BLOCK: {mark(best['ob'])}",f"SETUP SCORE: {best['score']}/10",'','SMART TARGETS: YES','STRUCTURE SL: YES','PROFIT FILTER: $500-$700','ANTI DUPLICATE: ON','','📋 ПРИЧИНА ВХОДА:',{'LIQUIDITY SWEEP':'Снятие ликвидности, BOS и ретест.','TREND CONTINUATION':'Продолжение тренда после ретеста.','MOMENTUM BREAKOUT':'Импульсный пробой структуры.','EARLY MOMENTUM':'Ранний импульс по тренду: свежий CHOCH, Stochastic и BOS.','COUNTER TREND MOMENTUM':'Импульс против тренда H4/H1 с отдельным лимитом риска.','LIQUIDITY REVERSAL':'Снятие ликвидности, CHOCH, BOS и ретест.'}[best['mode']],'SL за структурой с запасом ATR. TP по историческим уровням.',''])
     if ENABLE_BREAKEVEN: lines.extend(['🛡 После TP1 перенести SL в безубыток.','Перенести SL вручную в MT5.',''])
     lines.extend([(NOW+timedelta(hours=5)).strftime('%d.%m.%Y %H:%M')+' Астана','ID: '+best['sid'],'','DEMO SIGNAL - Twelve Data','Проверь цену и спред Vantage.','Прибыль и риск расчетные.'])
     signal=dict(id=best['sid'],side=side,entry=entry,sl=best['sl'],initial_sl=best['sl'],risk=best['risk'],initial_count=len(best['targets']),remaining=[x['price'] for x in best['targets']],cursor=(int(current_ts)//300+1)*300,hits=0,be=False,uncertain=False,closed=False); state['active'].append(signal); state['signals'].append(best['sid'])
