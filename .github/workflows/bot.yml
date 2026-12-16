@@ -1,4 +1,4 @@
-name: GOLD XAU PRO V12
+name: GOLD XAU PRO V12.1
 on:
   schedule:
     - cron: '*/5 * * * *'
