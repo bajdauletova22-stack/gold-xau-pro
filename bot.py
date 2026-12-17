@@ -357,6 +357,21 @@ def zone_report(frames,p,m):
 def main():
     print(VERSION)
     if NOW.weekday()==5 or (NOW.weekday()==6 and NOW.hour<22): print('Weekend'); return
+            m = candles('15min', 15)
+    bar_time = m[-1][0]
+    data = {
+        'M15': m,
+        'M30': candles('30min', 30),
+        'H1': candles('1h', 60),
+        'H4': candles('4h', 240)
+    }
+    for tf, minutes in (('M15', 15), ('M30', 30), ('H1', 60), ('H4', 240)):
+        close_time = data[tf][-1][0] + timedelta(minutes=minutes)
+        age = (NOW - close_time).total_seconds() / 60
+        print(f'{tf}: candle age={age:.1f} min')
+        if age > minutes + 7:
+            print(f'Stale {tf} market data')
+            return
     frames={}
     for tf,c in data.items():
         s=frames[tf]=smart_money(c); trend={1:'BUY',-1:'SELL',0:'NEUTRAL'}[s['trend']]
