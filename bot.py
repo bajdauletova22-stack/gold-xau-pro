@@ -3,7 +3,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from itertools import combinations
 
-VERSION = 'GOLD XAU PRO V13.4 ZONE ENGINE'
+VERSION = 'GOLD XAU PRO V13.5 ZONE ENGINE PRO'
 BALANCE = 10000
 CONTRACT = 100
 LOT_STEP = 0.01
@@ -200,41 +200,41 @@ def recent_events(s,side,text,age=3):
     return [e for e in s['events'] if e['side']==side and text in e['type'] and s['index']-e['i']<=age]
 
 def entry_setup(side,frames,m,quote):
-    s5,s15,s30,h1,h4=(frames[k] for k in ('M5','M15','M30','H1','H4'))
-    p,previous=m[-1][4],m[-2][4]; a=s5['atr']
+    s15,s30,h1,h4=(frames[k] for k in ('M15','M30','H1','H4'))
+    p,previous=m[-1][4],m[-2][4]; a=s15['atr']
     if a<=0: return None
     label='BUY' if side==1 else 'SELL'
     trend_ok=h1['trend']==side and (h4['trend']==side or s30['trend']==side)
     confirmation=side*(p-m[-1][1])>0 and side*(p-previous)>0
-    body=abs(p-m[-1][1]); bos=recent_events(s5,side,'BOS',2); choch=recent_events(s5,side,'CHOCH',3)
-    fresh_break=any(e['i']==s5['index'] for e in bos+choch)
-    swept=any(s['index']-s['sweeps'][side]<=5 for s in (s5,s15,s30))
+    body=abs(p-m[-1][1]); bos=recent_events(s15,side,'BOS',2); choch=recent_events(s15,side,'CHOCH',3)
+    fresh_break=any(e['i']==s15['index'] for e in bos+choch)
+    swept=all(s['index']-s['sweeps'][side]<=5 for s in (s15,s30))
     touched=[]
-    for tf in ('M5','M15','M30'):
+    for tf in ('M15','M30','H1','H4'):
         s=frames[tf]
         for z in s['zones']:
             if z['side']!=side or not {'OB':ENABLE_OB,'FVG':ENABLE_FVG,'IFVG':ENABLE_IFVG}[z['type']]: continue
             if z['type']=='OB' and z['grade']=='C': continue
-            if tf=='M5' and z['i']>=s['index']: continue
+            if tf=='M15' and z['i']>=s['index']: continue
             hit=any(r[3]<=z['top'] and r[2]>=z['bottom'] for r in m[-3:])
             valid=p>=z['bottom'] if side==1 else p<=z['top']
             if hit and valid and side*(quote-(z['bottom'] if side==1 else z['top']))>=0: touched.append({**z,'tf':tf})
-    ote_hit=any(s['trend']==side and s['ote'] is not None and s['ote'][0]<=p<=s['ote'][1] for s in (s5,s15,s30))
+    ote_hit=any(s['trend']==side and s['ote'] is not None and s['ote'][0]<=p<=s['ote'][1] for s in (s15,s30))
     broken_levels=[]
     for s in (s15,s30):
         for level,j in s['highs' if side==1 else 'lows'][-8:]:
-            # Break on an earlier closed M5 bar, then retest on the latest bar.
+            # Break on an earlier closed M15 bar, then retest on the latest bar.
             if not any(side*(m[k-1][4]-level)<=0 and side*(m[k][4]-level)>.05*a for k in range(len(m)-6,len(m)-1)): continue
             wick=m[-1][3 if side==1 else 2]
             if abs(wick-level)<=.30*a and side*(p-level)>.05*a: broken_levels.append(level)
-    internal=s5['internal']==side
+    internal=s15['internal']==side
     strategies={
         'BOS CONTINUATION':ENABLE_BOS and trend_ok and bool(bos) and fresh_break and confirmation,
         'CHOCH REVERSAL':ENABLE_CHOCH and ENABLE_REVERSAL and bool(choch) and swept and confirmation and internal,
         'LIQUIDITY SWEEP':ENABLE_SWEEP and swept and confirmation and bool(bos or choch),
         'ORDER BLOCK RETEST':ENABLE_OB and trend_ok and confirmation and internal and any(z['type']=='OB' for z in touched),
         'FVG RETEST':ENABLE_FVG and trend_ok and confirmation and internal and any(z['type']=='FVG' for z in touched),
-        'IFVG RETEST':ENABLE_IFVG and confirmation and internal and (trend_ok or bool(choch)) and any(z['type']=='IFVG' for z in touched),
+        'IFVG RETEST':ENABLE_IFVG and confirmation and internal and (trend_ok or (bool(choch) and swept)) and any(z['type']=='IFVG' for z in touched),
         'OTE PULLBACK':ENABLE_OTE and trend_ok and ote_hit and confirmation and internal,
         ('RESISTANCE BREAKOUT' if side==1 else 'SUPPORT BREAKOUT'):ENABLE_BREAKOUT and trend_ok and bool(broken_levels) and confirmation and body>=.25*a}
     values=[r[4] for r in m]
@@ -262,6 +262,15 @@ def build_trade(setup,frames,m,quote):
     anchor=min(anchors) if side==1 else max(anchors)
     sl=round(anchor-side*SL_BUFFER_ATR*a,2); distance=side*(p-sl)
     if distance<=0: return None
+    # Reject entries inside or too close to an opposing active zone.
+    for tf in ('M15','M30','H1','H4'):
+        for z in frames[tf]['zones']:
+            if z['side'] != -side or (z['type']=='OB' and z['grade']=='C'): continue
+            if z['bottom'] <= p <= z['top']:
+                print(f'{label}: BLOCKED inside opposing {tf} {z["type"]}'); return None
+            edge=z['bottom'] if side==1 else z['top']
+            if 0 < side*(edge-p) < max(.5*a, distance):
+                print(f'{label}: BLOCKED near opposing {tf} {z["type"]}'); return None
     candidates=[]
     for tf in ('M15','M30','H1','H4'):
         s=frames[tf]
@@ -320,23 +329,26 @@ def zone_report(frames,p,m):
                 hit=m[-1][3]<=hi and m[-1][2]>=lo
                 reaction=hit and side*(m[-1][4]-m[-1][1])>0 and side*(m[-1][4]-m[-2][4])>0
                 status='BREACHED (QUOTE)' if invalid else 'INSIDE' if inside else 'OUTSIDE'
-                print(f'{tf} {z["type"]} {z["grade"]}: {lo:.2f}-{hi:.2f} | {status} | DIST={dist:.2f} | M5 REACTION={reaction} | PREVIOUS TOUCH={z["touched"]}')
+                print(f'{tf} {z["type"]} {z["grade"]}: {lo:.2f}-{hi:.2f} | {status} | DIST={dist:.2f} | M15 REACTION={reaction} | PREVIOUS TOUCH={z["touched"]}')
                 count+=1
         print(f'{label} ZONES TOTAL: {count}')
 
 def main():
     print(VERSION)
     if NOW.weekday()==5 or (NOW.weekday()==6 and NOW.hour<22): print('Weekend'); return
-    m=candles('5min',5); bar_time=m[-1][0]
-    if NOW-bar_time>timedelta(minutes=12): print('Stale M5 market data'); return
-    data={'M5':m,'M15':candles('15min',15),'M30':candles('30min',30),'H1':candles('1h',60),'H4':candles('4h',240)}
+    m=candles('15min',15); bar_time=m[-1][0]
+    if NOW-bar_time>timedelta(minutes=22): print('Stale M15 market data'); return
+    data={'M15':m,'M30':candles('30min',30),'H1':candles('1h',60),'H4':candles('4h',240)}
+    for tf, minutes in (('M15',15),('M30',30),('H1',60),('H4',240)):
+        if NOW-data[tf][-1][0] > timedelta(minutes=2*minutes+5):
+            print(f'Stale {tf} market data'); return
     frames={}
     for tf,c in data.items():
         s=frames[tf]=smart_money(c); trend={1:'BUY',-1:'SELL',0:'NEUTRAL'}[s['trend']]
         print(f'{tf}: TREND={trend} OB={sum(z["type"]=="OB" for z in s["zones"])} FVG={sum(z["type"]=="FVG" for z in s["zones"])} IFVG={sum(z["type"]=="IFVG" for z in s["zones"])} LIQ={len(s["pools"])}')
     values=[r[4] for r in m]; strength=rsi(values); k=stochastic(m)
-    print(f'PRICE: {values[-1]:.2f}\nRSI M5: {strength:.2f}\nSTOCH M5: {k:.2f}\nATR M15: {frames["M15"]["atr"]:.2f}')
-    print('PRECHECK: closed M5 price; not an executable quote')
+    print(f'PRICE: {values[-1]:.2f}\nRSI M15: {strength:.2f}\nSTOCH M15: {k:.2f}\nATR M15: {frames["M15"]["atr"]:.2f}')
+    print('PRECHECK: closed M15 price; not an executable quote')
     zone_report(frames,values[-1],m)
     candidates=[]
     for side in (1,-1):
@@ -362,8 +374,8 @@ def main():
         print(f'NO SIGNAL: quote unavailable ({type(e).__name__}: {e if isinstance(e,ProviderLimit) else "provider or freshness check"})'); return
     print('LIVE QUOTE ZONE RECHECK')
     zone_report(frames,quote,m)
-    if abs(quote-values[-1])>.35*frames['M5']['atr']:
-        print('BLOCKED: quote moved too far from closed M5 confirmation'); return
+    if abs(quote-values[-1])>.35*frames['M15']['atr']:
+        print('BLOCKED: quote moved too far from closed M15 confirmation'); return
     trades=[]
     for side in candidates:
         setup=entry_setup(side,frames,m,quote)
@@ -384,7 +396,7 @@ def main():
     msg=f'🏆 {VERSION}\n\n{direction} XAUUSD\n🚀 ENTRY: {p:.2f}\n🛑 SL: {sl:.2f}\n\n'
     for i,x in enumerate(trade['targets'],1): msg+=f'TP{i}: {x:.2f} | {lot:.2f} lot | ${abs(x-p)*lot*CONTRACT:.2f}\n'
     msg+=f'\nTARGETS: {trade["target_count"]}\nTOTAL LOT: {trade["total_lot"]:.2f}\nRISK: ${risk:.2f}\nRISK %: {risk/BALANCE*100:.2f}%\nALL TP: ${profit:.2f}\nRR: 1:{rr:.2f}\nSCORE: {trade["score"]}\n\nSTRATEGIES:\n'+'\n'.join(trade['strategies'])
-    msg+=f'\n\nRSI M5: {strength:.2f}\nSTOCH M5: {k:.2f}\nSWEEP: {"YES" if trade["swept"] else "NO"}\nOTE: {"YES" if trade["ote"] else "NO"}'
+    msg+=f'\n\nRSI M15: {strength:.2f}\nSTOCH M15: {k:.2f}\nSWEEP: {"YES" if trade["swept"] else "NO"}\nOTE: {"YES" if trade["ote"] else "NO"}'
     for z in trade['zones'][:3]: msg+=f'\n{z["tf"]} {z["type"]} {z["grade"]}: {z["bottom"]:.2f}-{z["top"]:.2f}'
     msg+=f'\nQUOTE UTC: {quote_time:%H:%M:%S} | Twelve Data'
     msg+=f'\n\nПосле TP1: вручную в безубыток\n\nDEMO / TEST SIGNAL\nАстана: {astana:%d.%m.%Y %H:%M}'
