@@ -3,7 +3,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from itertools import combinations
 
-VERSION = 'GOLD XAU PRO V13.5 ZONE ENGINE PRO'
+VERSION = 'GOLD XAU PRO V13.6 ZONE REJECTION PRO'
 BALANCE = 10000
 CONTRACT = 100
 LOT_STEP = 0.01
@@ -240,16 +240,37 @@ def entry_setup(side,frames,m,quote):
     values=[r[4] for r in m]
     correction=any(side*(values[i]-values[i-1])<0 for i in range(len(values)-5,len(values)-1))
     strategies['TREND CONTINUATION']=ENABLE_CONTINUATION and trend_ok and internal and correction and confirmation and body>=.35*a and side*(p-ema(values,20))>0
+    # A recent touch followed by a directional rejection, without requiring BOS.
+    rejected=[]
+    for z in touched:
+        edge=z['top'] if side==1 else z['bottom']
+        invalid_edge=z['bottom'] if side==1 else z['top']
+        for j in range(len(m)-3,len(m)):
+            r=m[j]
+            if not (r[3]<=z['top'] and r[2]>=z['bottom']): continue
+            if any(side*(b[4]-invalid_edge)<0 for b in m[j:]): continue
+            if side*(p-edge)<.10*a or side*(quote-edge)<0: continue
+            if side*(quote-edge)>1.5*a: continue
+            if not confirmation or body<.20*a: continue
+            rejected.append(z); break
+    rejection=trend_ok and bool(rejected)
+    strategies['ZONE REJECTION']=rejection
+    print(f'{label}: confirmation={confirmation} internal={internal} body_ATR={body/a:.2f} rejection_zones={len(rejected)}')
+    print(f'{label}: rejection requires trend, recent touch, close beyond zone, directional candle and limited quote distance')
     active=[name for name,valid in strategies.items() if valid]
     print(f'{label}: trend={trend_ok} BOS={bool(bos)} CHOCH={bool(choch)} SWEEP={swept} ZONES={len(touched)} OTE={ote_hit}')
     for name,valid in strategies.items(): print(f'{label}: {name}={valid}')
     if not active: return None
     k=stochastic(m); strength=rsi(values)
     extreme=(side==-1 and (k<20 or strength<30)) or (side==1 and (k>80 or strength>70))
-    if extreme and not (broken_levels or (touched and internal and confirmation) or (swept and choch)):
+    if extreme and not (broken_levels or (touched and internal and confirmation) or (swept and choch) or rejection):
         print(f'{label}: extreme oscillator without retest or reversal confirmation')
         return None
     score=len(active)*2+sum(int(s['trend']==side) for s in (h1,h4,s15))+int(swept)+int(ote_hit)+int(any(z['type']=='OB' and z['grade']=='A' for z in touched))
+    # Independent evidence: higher-timeframe alignment and confirmed zone exit.
+    if rejection:
+        score+=int(s30['trend']==side)+int(any(z['tf'] in ('H1','H4') for z in rejected))
+    print(f'{label}: SCORE={score} / {MIN_SCORE}')
     return dict(side=side,strategies=active,score=score,zones=touched,swept=swept,ote=ote_hit)
 
 def build_trade(setup,frames,m,quote):
