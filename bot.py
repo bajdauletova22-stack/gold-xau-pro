@@ -3,7 +3,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from itertools import combinations
 
-VERSION = 'GOLD XAU PRO V13.3 ZONE ENGINE'
+VERSION = 'GOLD XAU PRO V13.4 ZONE ENGINE'
 BALANCE = 10000
 CONTRACT = 100
 LOT_STEP = 0.01
@@ -336,31 +336,39 @@ def main():
         print(f'{tf}: TREND={trend} OB={sum(z["type"]=="OB" for z in s["zones"])} FVG={sum(z["type"]=="FVG" for z in s["zones"])} IFVG={sum(z["type"]=="IFVG" for z in s["zones"])} LIQ={len(s["pools"])}')
     values=[r[4] for r in m]; strength=rsi(values); k=stochastic(m)
     print(f'PRICE: {values[-1]:.2f}\nRSI M5: {strength:.2f}\nSTOCH M5: {k:.2f}\nATR M15: {frames["M15"]["atr"]:.2f}')
-    # Report zones even when no entry qualifies or cooldown is active.
-    # 462 candle refreshes + up to 216 quote calls/day = 678 nominal.
-    # Three five-minute slots per hour are diagnostics only to conserve credits.
-    if NOW.minute//5 in (3,7,11):
-        print('QUOTE SKIPPED: budget slot; M5 close diagnostics only; no entry')
-        zone_report(frames,values[-1],m)
-        return
-    try:
-        quote,quote_time=fresh_quote()
-    except (RuntimeError,KeyError,ValueError,TypeError,ProviderLimit,urllib.error.URLError,TimeoutError) as e:
-        print(f'QUOTE UNAVAILABLE: {type(e).__name__}; zones below use M5 close only; signals blocked')
-        zone_report(frames,values[-1],m)
-        return
-    zone_report(frames,quote,m)
-    if abs(quote-values[-1])>.35*frames['M5']['atr']:
-        print('BLOCKED: quote moved too far from closed M5 confirmation'); return
-    if state.get('bar')==bar_time.isoformat(): print('Signal already sent for this bar'); return
+    print('PRECHECK: closed M5 price; not an executable quote')
+    zone_report(frames,values[-1],m)
+    candidates=[]
+    for side in (1,-1):
+        setup=entry_setup(side,frames,m,values[-1])
+        label='BUY' if side==1 else 'SELL'
+        if setup is None:
+            print(f'PRECHECK {label}: no qualifying strategy')
+        elif setup['score']<MIN_SCORE:
+            print(f'PRECHECK {label}: SCORE {setup["score"]} < {MIN_SCORE}')
+        else:
+            candidates.append(side)
+            print(f'PRECHECK {label}: candidate SCORE {setup["score"]}')
+    if not candidates:
+        print('NO SIGNAL: no qualifying preliminary setup; quote not requested'); return
+    if state.get('bar')==bar_time.isoformat(): print('NO SIGNAL: already sent for this bar'); return
     if state.get('last'):
         last=datetime.fromisoformat(state['last'])
         if last.tzinfo is None: last=last.replace(tzinfo=timezone.utc)
-        if NOW-last<timedelta(minutes=COOLDOWN): print('Signal cooldown'); return
+        if NOW-last<timedelta(minutes=COOLDOWN): print('NO SIGNAL: cooldown'); return
+    try:
+        quote,quote_time=fresh_quote()
+    except (RuntimeError,KeyError,ValueError,TypeError,ProviderLimit,urllib.error.URLError,TimeoutError) as e:
+        print(f'NO SIGNAL: quote unavailable ({type(e).__name__}: {e if isinstance(e,ProviderLimit) else "provider or freshness check"})'); return
+    print('LIVE QUOTE ZONE RECHECK')
+    zone_report(frames,quote,m)
+    if abs(quote-values[-1])>.35*frames['M5']['atr']:
+        print('BLOCKED: quote moved too far from closed M5 confirmation'); return
     trades=[]
-    for side in (1,-1):
+    for side in candidates:
         setup=entry_setup(side,frames,m,quote)
-        if setup is None: continue
+        if setup is None:
+            print(f'BLOCKED: {side} setup invalid at fresh quote'); continue
         if setup['score'] < MIN_SCORE:
             print(f'BLOCKED: {"BUY" if side==1 else "SELL"} SCORE {setup["score"]} < {MIN_SCORE}')
             continue
