@@ -1,51 +1,77 @@
-import math, os, json, urllib.request, urllib.parse, urllib.error, time
-from datetime import datetime, timezone, timedelta
-from pathlib import Path
-from itertools import combinations
+import os
+import math
+import json
+import time
+import urllib.request
+import urllib.parse
+import urllib.error
 
-VERSION = 'GOLD XAU PRO V13.7 DATA FIX PRO'
+from pathlib import Path
+from datetime import datetime, timezone, timedelta
+
+# ==========================================
+# GOLD XAU PRO V14.0 QUANT MOMENTUM
+# ==========================================
+
+VERSION = 'GOLD XAU PRO V14.0 QUANT MOMENTUM'
+
 BALANCE = 10000
+RISK_PERCENT = 1.0
+MAX_RISK = BALANCE * RISK_PERCENT / 100
+
 CONTRACT = 100
 LOT_STEP = 0.01
-MAX_RISK = BALANCE * 0.03
 
-MIN_TARGET_COUNT = 3
-MAX_TARGET_COUNT = 5
 MIN_RR = 2.0
-MIN_SCORE = 6
+MIN_TARGETS = 3
+MAX_TARGETS = 5
+
+EMA_FAST = 50
+EMA_SLOW = 200
+
+ADX_PERIOD = 14
+ADX_MIN = 25
+
+ATR_PERIOD = 14
+RSI_PERIOD = 14
+DONCHIAN_PERIOD = 20
+MOMENTUM_PERIOD = 12
+
+SL_BUFFER_ATR = 0.35
+MAX_SL_ATR = 5.0
+MAX_ENTRY_DRIFT_ATR = 0.35
 
 API_MINUTE_LIMIT = 6
 API_DAILY_LIMIT = 700
+
 COOLDOWN = 30
 
-SWING_LEN = 10
-INTERNAL_LEN = 5
-EQ_TOLERANCE = .25
-FVG_MIN_ATR = .50
-SWEEP_WINDOW = 10
-SL_BUFFER_ATR = .35
-TP_GAP_ATR = .30
+ENABLE_MOMENTUM = True
+ENABLE_DONCHIAN = True
+ENABLE_ORB = True
+ENABLE_ZONE_FILTER = True
+ENABLE_BREAKEVEN = True
 
-ENABLE_BOS = True
-ENABLE_CHOCH = True
-ENABLE_OB = True
-ENABLE_FVG = True
-ENABLE_IFVG = True
-ENABLE_SWEEP = True
-ENABLE_OTE = True
-ENABLE_BREAKOUT = True
-ENABLE_REVERSAL = True
-ENABLE_CONTINUATION = True
-ENABLE_ZONE_REJECTION = True
+# Session range in UTC
+ASIA_START = 0
+ASIA_END = 6
+ORB_END = 16
 
 STATE = Path('signal_state.json')
 CACHE = Path('market_cache.json')
-NOW = datetime.now(timezone.utc)
 
+NOW = datetime.now(timezone.utc)
+ASTANA = timezone(timedelta(hours=5))
+
+
+# ==========================================
+# STATE AND CACHE
+# ==========================================
 
 def load(path):
     try:
-        return json.loads(path.read_text())
+        data = json.loads(path.read_text())
+        return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -56,21 +82,26 @@ def save(path, data):
     tmp.replace(path)
 
 
-cache = load(CACHE)
 state = load(STATE)
+cache = load(CACHE)
 
 
 class ProviderLimit(Exception):
     pass
 
 
-class StaleData(RuntimeError):
+class StaleData(Exception):
     pass
 
+
+# ==========================================
+# API PROTECTION
+# ==========================================
 
 def reserve_credit():
     now = time.time()
     day = datetime.now(timezone.utc).date().isoformat()
+
     budget = cache.setdefault('budget', {})
 
     if budget.get('day') != day:
@@ -78,11 +109,11 @@ def reserve_credit():
 
     recent = [
         t for t in cache.get('requests', [])
-        if now-t < 60
+        if 0 <= now-t < 60
     ]
 
     if now < cache.get('blocked_until', 0):
-        raise ProviderLimit('API cooldown active')
+        raise ProviderLimit('API cooldown')
 
     if len(recent) >= API_MINUTE_LIMIT:
         raise ProviderLimit('Minute API limit')
@@ -92,6 +123,7 @@ def reserve_credit():
 
     cache['requests'] = recent + [now]
     budget['count'] = budget.get('count', 0) + 1
+
     save(CACHE, cache)
 
 
@@ -117,30 +149,17 @@ def request(url, payload=None):
             obj = json.load(response)
 
     except urllib.error.HTTPError as e:
-        if e.code == 429 and market:
-            try:
-                wait = int(
-                    e.headers.get('Retry-After', 300)
-                )
-            except (TypeError, ValueError):
-                wait = 300
-
-            cache['blocked_until'] = (
-                time.time() + max(60, wait)
-            )
-
+        if market and e.code == 429:
+            cache['blocked_until'] = time.time()+300
             save(CACHE, cache)
-            raise ProviderLimit(
-                'Twelve Data HTTP 429'
-            ) from None
+            raise ProviderLimit('HTTP 429') from None
 
         raise RuntimeError(
-            f'HTTP {e.code} from '
-            + ('Twelve Data' if market else 'Telegram')
+            f'HTTP error {e.code}'
         ) from None
 
     if market and str(obj.get('code')) == '429':
-        cache['blocked_until'] = time.time() + 300
+        cache['blocked_until'] = time.time()+300
         save(CACHE, cache)
         raise ProviderLimit('API quota exceeded')
 
@@ -166,12 +185,14 @@ def send(msg):
 
 
 # ==========================================
-# MARKET DATA FIX
+# MARKET DATA
 # ==========================================
 
 def candles(interval, minutes):
-    slot = int(NOW.timestamp()) // (minutes * 60)
-    saved = cache.get(interval, {})
+    slot = int(NOW.timestamp()) // (minutes*60)
+
+    key = 'v14_' + interval
+    saved = cache.get(key, {})
 
     def parse(rows):
         out = []
@@ -184,51 +205,57 @@ def candles(interval, minutes):
             else:
                 t = t.astimezone(timezone.utc)
 
-            if t + timedelta(minutes=minutes) <= NOW:
-                out.append((
-                    t,
-                    float(r['open']),
-                    float(r['high']),
-                    float(r['low']),
-                    float(r['close']),
-                    float(r.get('volume') or 0)
-                ))
+            if t + timedelta(minutes=minutes) > NOW:
+                continue
+
+            o = float(r['open'])
+            h = float(r['high'])
+            l = float(r['low'])
+            c = float(r['close'])
+
+            if not all(
+                math.isfinite(x) and x > 0
+                for x in (o, h, l, c)
+            ):
+                continue
+
+            if h < max(o, c) or l > min(o, c):
+                continue
+
+            out.append((t, o, h, l, c))
 
         return sorted(
             {r[0]: r for r in out}.values(),
             key=lambda r: r[0]
         )
 
-    def valid(out):
-        if len(out) < 205:
-            print(f'{interval}: insufficient candles')
+    def valid(rows):
+        if len(rows) < 205:
             return False
 
-        close_time = (
-            out[-1][0] + timedelta(minutes=minutes)
+        closed = (
+            rows[-1][0]
+            + timedelta(minutes=minutes)
         )
 
-        age = (
-            NOW - close_time
-        ).total_seconds() / 60
+        age = (NOW-closed).total_seconds()/60
 
         print(
             f'{interval}: '
-            f'OPEN={out[-1][0].isoformat()} '
-            f'CLOSE={close_time.isoformat()} '
+            f'CLOSE={closed.isoformat()} '
             f'AGE={age:.1f} min'
         )
 
-        return 0 <= age <= minutes + 7
+        return 0 <= age <= minutes+7
 
     if saved.get('slot') == slot and saved.get('rows'):
-        print(f'{interval}: cache hit')
         out = parse(saved['rows'])
 
         if valid(out):
+            print(f'{interval}: cache hit')
             return out
 
-        print(f'{interval}: stale cache; refreshing API')
+        print(f'{interval}: stale cache')
 
     query = urllib.parse.urlencode({
         'symbol': 'XAU/USD',
@@ -238,995 +265,31 @@ def candles(interval, minutes):
         'apikey': os.environ['TWELVE_DATA_API_KEY']
     })
 
-    rows = request(
+    obj = request(
         'https://api.twelvedata.com/time_series?'
         + query
-    )['values']
+    )
 
-    cache[interval] = {
+    rows = obj['values']
+
+    cache[key] = {
         'slot': slot,
         'rows': rows
     }
 
     save(CACHE, cache)
-    print(f'{interval}: API refresh')
 
     out = parse(rows)
 
     if not valid(out):
         raise StaleData(
-            f'{interval}: stale or insufficient provider candles'
+            f'{interval}: stale provider candles'
         )
+
+    print(f'{interval}: API refresh')
 
     return out
 
-
-# ==========================================
-# INDICATORS
-# ==========================================
-
-def ema(values, n):
-    result = values[0]
-
-    for x in values[1:]:
-        result += 2 / (n+1) * (x-result)
-
-    return result
-
-
-def rsi(values, n=14):
-    d = [
-        b-a for a, b in zip(values, values[1:])
-    ]
-
-    g = sum(max(x, 0) for x in d[:n]) / n
-    l = sum(max(-x, 0) for x in d[:n]) / n
-
-    for x in d[n:]:
-        g = (g*(n-1)+max(x, 0))/n
-        l = (l*(n-1)+max(-x, 0))/n
-
-    return 100*g/(g+l) if g+l else 50
-
-
-def atr_series(c, n=14):
-    tr = [c[0][2]-c[0][3]]
-
-    tr += [
-        max(
-            b[2]-b[3],
-            abs(b[2]-p[4]),
-            abs(b[3]-p[4])
-        )
-        for p, b in zip(c, c[1:])
-    ]
-
-    result = []
-
-    for i, x in enumerate(tr):
-        result.append(
-            sum(tr[:i+1])/(i+1)
-            if i < n
-            else (result[-1]*(n-1)+x)/n
-        )
-
-    return result
-
-
-def stochastic(c, n=14):
-    hi = max(r[2] for r in c[-n:])
-    lo = min(r[3] for r in c[-n:])
-
-    return (
-        100*(c[-1][4]-lo)/(hi-lo)
-        if hi > lo else 50
-    )
-
-
-def pivot(c, j, n, side):
-    if j < n or j+n >= len(c):
-        return False
-
-    col = 2 if side == 1 else 3
-
-    return all(
-        side*(c[j][col]-c[k][col]) > 0
-        for k in range(j-n, j+n+1)
-        if k != j
-    )
-
-
-# ==========================================
-# SMART MONEY ENGINE
-# ==========================================
-
-def smart_money(c):
-    atrs = atr_series(c)
-
-    swing = {
-        'trend': 0,
-        'high': None,
-        'low': None,
-        'hb': False,
-        'lb': False
-    }
-
-    internal = dict(swing)
-
-    highs, lows, events, pools, zones = [], [], [], [], []
-
-    sweeps = {1: -1000, -1: -1000}
-    trail_hi = trail_lo = None
-
-    closes = [r[4] for r in c]
-
-    for i, (t, o, h, l, p, vol) in enumerate(c):
-        a = atrs[i]
-
-        for n, structure, kind in (
-            (SWING_LEN, swing, 'SWING'),
-            (INTERNAL_LEN, internal, 'INTERNAL')
-        ):
-            j = i-n
-
-            if j < n:
-                continue
-
-            for side in (1, -1):
-                if not pivot(c, j, n, side):
-                    continue
-
-                key = 'high' if side == 1 else 'low'
-                broken = 'hb' if side == 1 else 'lb'
-
-                value = c[j][2 if side == 1 else 3]
-                previous = structure[key]
-
-                structure[key] = (value, j)
-                structure[broken] = False
-
-                if kind != 'SWING':
-                    continue
-
-                (highs if side == 1 else lows).append(
-                    (value, j)
-                )
-
-                if (
-                    previous is not None
-                    and abs(value-previous[0])
-                    <= a*EQ_TOLERANCE
-                ):
-                    level = (
-                        max(value, previous[0])
-                        if side == 1
-                        else min(value, previous[0])
-                    )
-
-                    dead = False
-
-                    for k in range(j+1, i):
-                        old = c[k]
-                        wick = old[2 if side == 1 else 3]
-
-                        if side*(old[4]-level) > 0:
-                            dead = True
-                            break
-
-                        if side*(wick-level) > 0:
-                            sweeps[-side] = max(
-                                sweeps[-side], k
-                            )
-                            dead = True
-                            break
-
-                    if not dead:
-                        match = next((
-                            z for z in pools
-                            if z['side'] == side
-                            and abs(z['level']-level)
-                            <= a*EQ_TOLERANCE
-                        ), None)
-
-                        if match:
-                            match['level'] = (
-                                max(match['level'], level)
-                                if side == 1
-                                else min(match['level'], level)
-                            )
-                        else:
-                            pools.append({
-                                'side': side,
-                                'level': level
-                            })
-
-        for pool in pools[:]:
-            side = pool['side']
-            level = pool['level']
-            wick = h if side == 1 else l
-
-            if side*(p-level) > 0:
-                pools.remove(pool)
-
-            elif side*(wick-level) > 0:
-                sweeps[-side] = i
-
-                events.append({
-                    'i': i,
-                    'side': -side,
-                    'type': (
-                        'BSL SWEEP'
-                        if side == 1
-                        else 'SSL SWEEP'
-                    ),
-                    'level': level
-                })
-
-                pools.remove(pool)
-
-        pools = pools[-6:]
-
-        if i >= 2:
-            if l-c[i-2][2] > a*FVG_MIN_ATR:
-                zones.append(dict(
-                    type='FVG',
-                    side=1,
-                    top=l,
-                    bottom=c[i-2][2],
-                    i=i,
-                    grade='B',
-                    touched=False
-                ))
-
-            if c[i-2][3]-h > a*FVG_MIN_ATR:
-                zones.append(dict(
-                    type='FVG',
-                    side=-1,
-                    top=c[i-2][3],
-                    bottom=h,
-                    i=i,
-                    grade='B',
-                    touched=False
-                ))
-
-        for z in zones[:]:
-            if z['i'] == i:
-                continue
-
-            side = z['side']
-            top = z['top']
-            bottom = z['bottom']
-
-            crossed = (
-                p < bottom if side == 1 else p > top
-            )
-
-            filled = (
-                l <= bottom if side == 1 else h >= top
-            )
-
-            if z['type'] == 'FVG' and filled:
-                zones.remove(z)
-
-                if ENABLE_IFVG and crossed:
-                    zones.append(dict(
-                        type='IFVG',
-                        side=-side,
-                        top=top,
-                        bottom=bottom,
-                        i=i,
-                        grade='B',
-                        touched=False
-                    ))
-
-                continue
-
-            if (
-                (z['type'] == 'OB' and filled)
-                or (z['type'] == 'IFVG' and crossed)
-            ):
-                zones.remove(z)
-                continue
-
-            if (
-                l <= top
-                and h >= bottom
-                and not z['touched']
-            ):
-                z['touched'] = True
-
-                events.append(dict(
-                    i=i,
-                    side=side,
-                    type=z['type']+' RETEST',
-                    level=(top+bottom)/2,
-                    grade=z['grade']
-                ))
-
-        for structure, kind in (
-            (swing, 'SWING'),
-            (internal, 'INTERNAL')
-        ):
-            for side in (1, -1):
-                key = 'high' if side == 1 else 'low'
-                broken = 'hb' if side == 1 else 'lb'
-                level = structure[key]
-
-                if (
-                    level is None
-                    or structure[broken]
-                    or i < 50
-                    or side*(p-level[0]) <= 0
-                ):
-                    continue
-
-                event_type = (
-                    'CHOCH'
-                    if structure['trend'] == -side
-                    else 'BOS'
-                )
-
-                structure['trend'] = side
-                structure[broken] = True
-
-                events.append(dict(
-                    i=i,
-                    side=side,
-                    type=kind+' '+event_type,
-                    level=level[0]
-                ))
-
-                if kind != 'SWING':
-                    continue
-
-                opposite = structure[
-                    'low' if side == 1 else 'high'
-                ]
-
-                if side == 1:
-                    trail_lo = opposite[0] if opposite else l
-                    trail_hi = h
-                else:
-                    trail_hi = opposite[0] if opposite else h
-                    trail_lo = l
-
-                if not ENABLE_OB:
-                    continue
-
-                start = max(
-                    0, i-30,
-                    opposite[1] if opposite else 0
-                )
-
-                for k in range(i-1, start-1, -1):
-                    old = c[k]
-
-                    if side*(old[4]-old[1]) >= 0:
-                        continue
-
-                    top, bottom = old[2], old[3]
-
-                    score = int(any(
-                        z['type'] == 'FVG'
-                        and z['side'] == side
-                        and bottom <= z['top']
-                        and top >= z['bottom']
-                        for z in zones
-                    ))
-
-                    score += int(
-                        i-sweeps[side] <= SWEEP_WINDOW
-                    )
-
-                    if i >= 20:
-                        baseline = sum(
-                            x[5] for x in c[i-20:i]
-                        ) / 20
-
-                        score += int(
-                            baseline > 0
-                            and vol > baseline*1.5
-                        )
-
-                    score += int(
-                        side*(p-ema(closes[:i+1], 50)) > 0
-                    )
-
-                    grade = (
-                        'A' if score >= 2
-                        else 'B' if score == 1
-                        else 'C'
-                    )
-
-                    if not (
-                        l < bottom if side == 1 else h > top
-                    ):
-                        zones.append(dict(
-                            type='OB',
-                            side=side,
-                            top=top,
-                            bottom=bottom,
-                            i=i,
-                            grade=grade,
-                            touched=False
-                        ))
-
-                    break
-
-        if swing['trend'] == 1:
-            trail_hi = (
-                h if trail_hi is None
-                else max(trail_hi, h)
-            )
-
-        elif swing['trend'] == -1:
-            trail_lo = (
-                l if trail_lo is None
-                else min(trail_lo, l)
-            )
-
-        zones = [
-            z
-            for kind in ('OB', 'FVG', 'IFVG')
-            for z in [
-                item for item in zones
-                if item['type'] == kind
-            ][-5:]
-        ]
-
-    ote = None
-
-    if (
-        trail_hi is not None
-        and trail_lo is not None
-        and trail_hi > trail_lo
-        and swing['trend'] != 0
-    ):
-        width = trail_hi-trail_lo
-
-        ote = (
-            (
-                trail_hi-width*.786,
-                trail_hi-width*.618
-            )
-            if swing['trend'] == 1
-            else (
-                trail_lo+width*.618,
-                trail_lo+width*.786
-            )
-        )
-
-    return dict(
-        trend=swing['trend'],
-        internal=internal['trend'],
-        highs=highs,
-        lows=lows,
-        zones=zones,
-        pools=pools,
-        events=events,
-        sweeps=sweeps,
-        ote=ote,
-        trail_hi=trail_hi,
-        trail_lo=trail_lo,
-        atr=atrs[-1],
-        index=len(c)-1
-    )
-
-
-def recent_events(s, side, text, age=3):
-    return [
-        e for e in s['events']
-        if e['side'] == side
-        and text in e['type']
-        and s['index']-e['i'] <= age
-    ]
-
-
-# ==========================================
-# ENTRY ENGINE M15
-# ==========================================
-
-def entry_setup(side, frames, m, quote):
-    s15, s30, h1, h4 = (
-        frames[k]
-        for k in ('M15', 'M30', 'H1', 'H4')
-    )
-
-    p, previous = m[-1][4], m[-2][4]
-    a = s15['atr']
-
-    if a <= 0:
-        return None
-
-    label = 'BUY' if side == 1 else 'SELL'
-
-    trend_ok = (
-        h1['trend'] == side
-        and (
-            h4['trend'] == side
-            or s30['trend'] == side
-        )
-    )
-
-    confirmation = (
-        side*(p-m[-1][1]) > 0
-        and side*(p-previous) > 0
-    )
-
-    body = abs(p-m[-1][1])
-
-    bos = recent_events(s15, side, 'BOS', 2)
-    choch = recent_events(s15, side, 'CHOCH', 3)
-
-    fresh_break = any(
-        e['i'] == s15['index']
-        for e in bos+choch
-    )
-
-    swept = all(
-        s['index']-s['sweeps'][side] <= 5
-        for s in (s15, s30)
-    )
-
-    touched = []
-
-    for tf in ('M15', 'M30', 'H1', 'H4'):
-        s = frames[tf]
-
-        for z in s['zones']:
-            if z['side'] != side:
-                continue
-
-            if not {
-                'OB': ENABLE_OB,
-                'FVG': ENABLE_FVG,
-                'IFVG': ENABLE_IFVG
-            }[z['type']]:
-                continue
-
-            if z['type'] == 'OB' and z['grade'] == 'C':
-                continue
-
-            if tf == 'M15' and z['i'] >= s['index']:
-                continue
-
-            hit = any(
-                r[3] <= z['top']
-                and r[2] >= z['bottom']
-                for r in m[-3:]
-            )
-
-            valid = (
-                p >= z['bottom']
-                if side == 1
-                else p <= z['top']
-            )
-
-            edge = (
-                z['bottom'] if side == 1 else z['top']
-            )
-
-            if hit and valid and side*(quote-edge) >= 0:
-                touched.append({**z, 'tf': tf})
-
-    ote_hit = any(
-        s['trend'] == side
-        and s['ote'] is not None
-        and s['ote'][0] <= p <= s['ote'][1]
-        for s in (s15, s30)
-    )
-
-    broken_levels = []
-
-    for s in (s15, s30):
-        levels = s[
-            'highs' if side == 1 else 'lows'
-        ][-8:]
-
-        for level, j in levels:
-            if not any(
-                side*(m[k-1][4]-level) <= 0
-                and side*(m[k][4]-level) > .05*a
-                for k in range(len(m)-6, len(m)-1)
-            ):
-                continue
-
-            wick = m[-1][3 if side == 1 else 2]
-
-            if (
-                abs(wick-level) <= .30*a
-                and side*(p-level) > .05*a
-            ):
-                broken_levels.append(level)
-
-    internal = s15['internal'] == side
-
-    strategies = {
-        'BOS CONTINUATION':
-            ENABLE_BOS and trend_ok
-            and bool(bos) and fresh_break
-            and confirmation,
-
-        'CHOCH REVERSAL':
-            ENABLE_CHOCH and ENABLE_REVERSAL
-            and bool(choch) and swept
-            and confirmation and internal,
-
-        'LIQUIDITY SWEEP':
-            ENABLE_SWEEP and swept
-            and confirmation and bool(bos or choch),
-
-        'ORDER BLOCK RETEST':
-            ENABLE_OB and trend_ok
-            and confirmation and internal
-            and any(z['type'] == 'OB' for z in touched),
-
-        'FVG RETEST':
-            ENABLE_FVG and trend_ok
-            and confirmation and internal
-            and any(z['type'] == 'FVG' for z in touched),
-
-        'IFVG RETEST':
-            ENABLE_IFVG and confirmation and internal
-            and (trend_ok or (bool(choch) and swept))
-            and any(z['type'] == 'IFVG' for z in touched),
-
-        'OTE PULLBACK':
-            ENABLE_OTE and trend_ok and ote_hit
-            and confirmation and internal,
-
-        (
-            'RESISTANCE BREAKOUT'
-            if side == 1
-            else 'SUPPORT BREAKOUT'
-        ):
-            ENABLE_BREAKOUT and trend_ok
-            and bool(broken_levels)
-            and confirmation and body >= .25*a
-    }
-
-    values = [r[4] for r in m]
-
-    correction = any(
-        side*(values[i]-values[i-1]) < 0
-        for i in range(len(values)-5, len(values)-1)
-    )
-
-    strategies['TREND CONTINUATION'] = (
-        ENABLE_CONTINUATION
-        and trend_ok
-        and internal
-        and correction
-        and confirmation
-        and body >= .35*a
-        and side*(p-ema(values, 20)) > 0
-    )
-
-    rejected = []
-
-    for z in touched:
-        edge = (
-            z['top'] if side == 1 else z['bottom']
-        )
-
-        invalid_edge = (
-            z['bottom'] if side == 1 else z['top']
-        )
-
-        for j in range(len(m)-3, len(m)):
-            r = m[j]
-
-            if not (
-                r[3] <= z['top']
-                and r[2] >= z['bottom']
-            ):
-                continue
-
-            if any(
-                side*(b[4]-invalid_edge) < 0
-                for b in m[j:]
-            ):
-                continue
-
-            if (
-                side*(p-edge) < .10*a
-                or side*(quote-edge) < 0
-            ):
-                continue
-
-            if side*(quote-edge) > 1.5*a:
-                continue
-
-            if not confirmation or body < .20*a:
-                continue
-
-            rejected.append(z)
-            break
-
-    rejection = (
-        ENABLE_ZONE_REJECTION
-        and trend_ok
-        and bool(rejected)
-    )
-
-    strategies['ZONE REJECTION'] = rejection
-
-    print(
-        f'{label}: confirmation={confirmation} '
-        f'internal={internal} '
-        f'body_ATR={body/a:.2f} '
-        f'rejection_zones={len(rejected)}'
-    )
-
-    active = [
-        name for name, valid in strategies.items()
-        if valid
-    ]
-
-    print(
-        f'{label}: trend={trend_ok} '
-        f'BOS={bool(bos)} CHOCH={bool(choch)} '
-        f'SWEEP={swept} ZONES={len(touched)} '
-        f'OTE={ote_hit}'
-    )
-
-    for name, valid in strategies.items():
-        print(f'{label}: {name}={valid}')
-
-    if not active:
-        return None
-
-    k = stochastic(m)
-    strength = rsi(values)
-
-    extreme = (
-        (side == -1 and (k < 20 or strength < 30))
-        or (side == 1 and (k > 80 or strength > 70))
-    )
-
-    if extreme and not (
-        broken_levels
-        or (touched and internal and confirmation)
-        or (swept and choch)
-        or rejection
-    ):
-        print(
-            f'{label}: extreme oscillator '
-            'without confirmation'
-        )
-        return None
-
-    score = (
-        len(active)*2
-        + sum(
-            int(s['trend'] == side)
-            for s in (h1, h4, s15)
-        )
-        + int(swept)
-        + int(ote_hit)
-        + int(any(
-            z['type'] == 'OB'
-            and z['grade'] == 'A'
-            for z in touched
-        ))
-    )
-
-    if rejection:
-        score += int(s30['trend'] == side)
-        score += int(any(
-            z['tf'] in ('H1', 'H4')
-            for z in rejected
-        ))
-
-    print(f'{label}: SCORE={score} / {MIN_SCORE}')
-
-    return dict(
-        side=side,
-        strategies=active,
-        score=score,
-        zones=touched,
-        swept=swept,
-        ote=ote_hit
-    )
-
-
-# ==========================================
-# RISK AND TARGET ENGINE
-# ==========================================
-
-def build_trade(setup, frames, m, quote):
-    side = setup['side']
-    p = round(quote, 2)
-    a = frames['M15']['atr']
-
-    label = 'BUY' if side == 1 else 'SELL'
-
-    if a <= 0:
-        return None
-
-    anchors = [
-        r[3 if side == 1 else 2]
-        for r in m[-6:]
-    ]
-
-    for z in setup['zones']:
-        level = (
-            z['bottom'] if side == 1 else z['top']
-        )
-
-        if 0 < side*(p-level) <= 2*a:
-            anchors.append(level)
-
-    anchor = (
-        min(anchors) if side == 1 else max(anchors)
-    )
-
-    sl = round(anchor-side*SL_BUFFER_ATR*a, 2)
-    distance = side*(p-sl)
-
-    if distance <= 0:
-        return None
-
-    for tf in ('M15', 'M30', 'H1', 'H4'):
-        for z in frames[tf]['zones']:
-            if (
-                z['side'] != -side
-                or (
-                    z['type'] == 'OB'
-                    and z['grade'] == 'C'
-                )
-            ):
-                continue
-
-            if z['bottom'] <= p <= z['top']:
-                print(
-                    f'{label}: BLOCKED inside '
-                    f'opposing {tf} {z["type"]}'
-                )
-                return None
-
-            edge = (
-                z['bottom'] if side == 1 else z['top']
-            )
-
-            if 0 < side*(edge-p) < max(.5*a, distance):
-                print(
-                    f'{label}: BLOCKED near '
-                    f'opposing {tf} {z["type"]}'
-                )
-                return None
-
-    candidates = []
-
-    for tf in ('M15', 'M30', 'H1', 'H4'):
-        s = frames[tf]
-
-        candidates.extend(
-            x[0] for x in s[
-                'highs' if side == 1 else 'lows'
-            ][-20:]
-        )
-
-        candidates.extend(
-            pool['level']
-            for pool in s['pools']
-            if pool['side'] == side
-        )
-
-        candidates.extend(
-            z['bottom'] if side == 1 else z['top']
-            for z in s['zones']
-            if z['side'] == -side
-        )
-
-        candidates.append(
-            s['trail_hi'] if side == 1 else s['trail_lo']
-        )
-
-    candidates = sorted(
-        set(
-            round(x-side*.10*a, 2)
-            for x in candidates
-            if x is not None
-        ),
-        reverse=side == -1
-    )
-
-    levels = []
-
-    for x in candidates:
-        if (
-            .30*a <= side*(x-p) <= 6*distance
-            and (
-                not levels
-                or abs(x-levels[-1]) >= TP_GAP_ATR*a
-            )
-        ):
-            levels.append(x)
-
-    print(f'{label}: {len(levels)} valid target levels')
-
-    for count in range(
-        min(MAX_TARGET_COUNT, len(levels)),
-        MIN_TARGET_COUNT-1,
-        -1
-    ):
-        units = math.floor(
-            MAX_RISK /
-            (distance*CONTRACT*count*LOT_STEP)
-        )
-
-        lot = round(units*LOT_STEP, 2)
-        risk = distance*lot*CONTRACT*count
-
-        while risk > MAX_RISK and lot >= LOT_STEP:
-            lot = round(lot-LOT_STEP, 2)
-            risk = distance*lot*CONTRACT*count
-
-        if lot < LOT_STEP or risk <= 0:
-            continue
-
-        best = None
-        best_rank = None
-
-        for targets in combinations(levels[:18], count):
-            profit = sum(
-                abs(x-p)*lot*CONTRACT
-                for x in targets
-            )
-
-            rr = profit/risk
-
-            if (
-                rr < MIN_RR
-                or abs(targets[0]-p)*lot*CONTRACT
-                < .20*risk
-            ):
-                continue
-
-            rank = (
-                abs(targets[-1]-p),
-                abs(rr-MIN_RR),
-                abs(targets[0]-p)
-            )
-
-            if best_rank is None or rank < best_rank:
-                best_rank = rank
-
-                best = dict(
-                    targets=targets,
-                    profit=profit,
-                    rr=rr
-                )
-
-        if best is not None:
-            print(
-                f'{label}: ENTRY={p:.2f} '
-                f'SL={sl:.2f} TARGETS={count} '
-                f'LOT={lot:.2f} RISK=${risk:.2f} '
-                f'RR=1:{best["rr"]:.2f}'
-            )
-
-            return {
-                **setup,
-                **best,
-                'entry': p,
-                'sl': sl,
-                'lot': lot,
-                'risk': risk,
-                'target_count': count,
-                'total_lot': round(lot*count, 2)
-            }
-
-        print(f'{label}: {count} targets failed RR filter')
-
-    print(f'{label}: no valid target combination')
-    return None
-
-
-# ==========================================
-# LIVE QUOTE
-# ==========================================
 
 def fresh_quote():
     query = urllib.parse.urlencode({
@@ -1237,10 +300,11 @@ def fresh_quote():
     })
 
     obj = request(
-        'https://api.twelvedata.com/quote?' + query
+        'https://api.twelvedata.com/quote?'
+        + query
     )
 
-    p = float(obj['close'])
+    price = float(obj['close'])
 
     stamp = datetime.fromtimestamp(
         int(obj['timestamp']),
@@ -1251,188 +315,827 @@ def fresh_quote():
         datetime.now(timezone.utc)-stamp
     ).total_seconds()
 
-    if (
-        not math.isfinite(p)
-        or p <= 0
-        or not -10 <= age <= 120
-    ):
-        raise RuntimeError('Quote stale or invalid')
+    if not math.isfinite(price) or price <= 0:
+        raise StaleData('Invalid quote')
+
+    if not -10 <= age <= 120:
+        raise StaleData('Stale quote')
 
     if str(
         obj.get('is_market_open', 'true')
     ).lower() == 'false':
-        raise RuntimeError('Market closed')
+        raise StaleData('Market closed')
 
-    print(
-        f'QUOTE: {p:.2f} '
-        f'UTC={stamp.isoformat()} '
-        f'AGE={age:.0f}s | Twelve Data'
+    print(f'LIVE QUOTE: {price:.2f} AGE={age:.0f}s')
+
+    return price, stamp
+
+
+# ==========================================
+# QUANT INDICATORS
+# ==========================================
+
+def ema(values, period):
+    result = sum(values[:period])/period
+    alpha = 2/(period+1)
+
+    for value in values[period:]:
+        result += alpha*(value-result)
+
+    return result
+
+
+def wilder(values, period):
+    if len(values) < period:
+        return []
+
+    result = [sum(values[:period])/period]
+
+    for value in values[period:]:
+        result.append(
+            (result[-1]*(period-1)+value)/period
+        )
+
+    return result
+
+
+def atr(c, period=ATR_PERIOD):
+    tr = []
+
+    for i in range(1, len(c)):
+        h, l = c[i][2], c[i][3]
+        previous = c[i-1][4]
+
+        tr.append(max(
+            h-l,
+            abs(h-previous),
+            abs(l-previous)
+        ))
+
+    return wilder(tr, period)[-1]
+
+
+def rsi(values, period=RSI_PERIOD):
+    changes = [
+        b-a for a, b in zip(values, values[1:])
+    ]
+
+    gains = wilder(
+        [max(x, 0) for x in changes],
+        period
+    )[-1]
+
+    losses = wilder(
+        [max(-x, 0) for x in changes],
+        period
+    )[-1]
+
+    if gains+losses == 0:
+        return 50
+
+    return 100*gains/(gains+losses)
+
+
+def adx(c, period=ADX_PERIOD):
+    tr, plus, minus = [], [], []
+
+    for i in range(1, len(c)):
+        h, l = c[i][2], c[i][3]
+
+        ph = c[i-1][2]
+        pl = c[i-1][3]
+        pc = c[i-1][4]
+
+        up = h-ph
+        down = pl-l
+
+        plus.append(
+            up if up > down and up > 0 else 0
+        )
+
+        minus.append(
+            down if down > up and down > 0 else 0
+        )
+
+        tr.append(max(
+            h-l,
+            abs(h-pc),
+            abs(l-pc)
+        ))
+
+    smooth_tr = wilder(tr, period)
+    smooth_plus = wilder(plus, period)
+    smooth_minus = wilder(minus, period)
+
+    dx = []
+    pdi = mdi = 0
+
+    for t, p, m in zip(
+        smooth_tr, smooth_plus, smooth_minus
+    ):
+        pdi = 100*p/t if t else 0
+        mdi = 100*m/t if t else 0
+
+        total = pdi+mdi
+
+        dx.append(
+            100*abs(pdi-mdi)/total
+            if total else 0
+        )
+
+    return wilder(dx, period)[-1], pdi, mdi
+
+
+def momentum(c, period=MOMENTUM_PERIOD):
+    return 100*(
+        c[-1][4]/c[-1-period][4]-1
     )
 
-    return p, stamp
+
+def donchian(c, period=DONCHIAN_PERIOD):
+    previous = c[-period-1:-1]
+
+    return (
+        max(x[2] for x in previous),
+        min(x[3] for x in previous)
+    )
+
+
+def frame(c):
+    values = [x[4] for x in c]
+
+    fast = ema(values, EMA_FAST)
+    slow = ema(values, EMA_SLOW)
+
+    strength, pdi, mdi = adx(c)
+
+    return {
+        'price': values[-1],
+        'ema20': ema(values, 20),
+        'ema50': fast,
+        'ema200': slow,
+        'trend': 1 if fast > slow else -1,
+        'adx': strength,
+        'pdi': pdi,
+        'mdi': mdi,
+        'atr': atr(c),
+        'rsi': rsi(values),
+        'momentum': momentum(c)
+    }
 
 
 # ==========================================
-# ZONE REPORT
+# SUPPORT AND RESISTANCE
 # ==========================================
 
-def zone_report(frames, p, m):
-    for side in (1, -1):
-        label = 'BUY' if side == 1 else 'SELL'
+def pivots(c, n=5):
+    highs, lows = [], []
 
-        print(f'=== {label} ZONES ===')
+    for i in range(n, len(c)-n):
+        window = c[i-n:i+n+1]
 
-        count = 0
+        if all(
+            c[i][2] > x[2]
+            for j, x in enumerate(window)
+            if j != n
+        ):
+            highs.append(c[i][2])
 
-        for tf, s in frames.items():
-            ordered = sorted(
-                s['zones'],
-                key=lambda z: max(
-                    z['bottom']-p,
-                    p-z['top'],
-                    0
-                )
+        if all(
+            c[i][3] < x[3]
+            for j, x in enumerate(window)
+            if j != n
+        ):
+            lows.append(c[i][3])
+
+    return highs, lows
+
+
+# ==========================================
+# FVG / IFVG ZONES
+# ==========================================
+
+def market_zones(c):
+    zones = []
+    a = atr(c)
+
+    for i in range(max(2, len(c)-100), len(c)):
+        o, h, l, p = c[i][1:]
+
+        for z in zones[:]:
+            side = z['side']
+
+            crossed = (
+                p < z['low']
+                if side == 1
+                else p > z['high']
             )
 
-            for z in ordered:
-                if z['side'] != side:
-                    continue
+            filled = (
+                l <= z['low']
+                if side == 1
+                else h >= z['high']
+            )
 
-                lo, hi = z['bottom'], z['top']
+            if z['type'] == 'FVG' and filled:
+                zones.remove(z)
 
-                invalid = (
-                    p < lo if side == 1 else p > hi
-                )
+                if crossed:
+                    zones.append({
+                        **z,
+                        'side': -side,
+                        'type': 'IFVG'
+                    })
 
-                inside = lo <= p <= hi
-                dist = max(lo-p, p-hi, 0)
+            elif z['type'] == 'IFVG' and crossed:
+                zones.remove(z)
 
-                hit = (
-                    m[-1][3] <= hi
-                    and m[-1][2] >= lo
-                )
+        if l-c[i-2][2] >= .35*a:
+            zones.append({
+                'type': 'FVG',
+                'side': 1,
+                'low': c[i-2][2],
+                'high': l
+            })
 
-                reaction = (
-                    hit
-                    and side*(m[-1][4]-m[-1][1]) > 0
-                    and side*(m[-1][4]-m[-2][4]) > 0
-                )
+        if c[i-2][3]-h >= .35*a:
+            zones.append({
+                'type': 'FVG',
+                'side': -1,
+                'low': h,
+                'high': c[i-2][3]
+            })
 
-                status = (
-                    'BREACHED (QUOTE)' if invalid
-                    else 'INSIDE' if inside
-                    else 'OUTSIDE'
-                )
+        zones = zones[-20:]
 
-                print(
-                    f'{tf} {z["type"]} {z["grade"]}: '
-                    f'{lo:.2f}-{hi:.2f} | {status} | '
-                    f'DIST={dist:.2f} | '
-                    f'M15 REACTION={reaction} | '
-                    f'PREVIOUS TOUCH={z["touched"]}'
-                )
-
-                count += 1
-
-        print(f'{label} ZONES TOTAL: {count}')
+    return zones
 
 
 # ==========================================
-# MAIN
+# LIQUIDITY SWEEP
+# ==========================================
+
+def liquidity_sweep(c, side):
+    a = atr(c)
+
+    for i in range(len(c)-3, len(c)):
+        previous = c[i-20:i]
+
+        if side == 1:
+            level = min(x[3] for x in previous)
+
+            if (
+                c[i][3] < level-.05*a
+                and c[i][4] > level
+            ):
+                return True
+
+        else:
+            level = max(x[2] for x in previous)
+
+            if (
+                c[i][2] > level+.05*a
+                and c[i][4] < level
+            ):
+                return True
+
+    return False
+
+
+# ==========================================
+# SESSION ORB
+# ==========================================
+
+def asia_range(c):
+    today = NOW.date()
+
+    start = datetime(
+        today.year, today.month, today.day,
+        ASIA_START, tzinfo=timezone.utc
+    )
+
+    end = datetime(
+        today.year, today.month, today.day,
+        ASIA_END, tzinfo=timezone.utc
+    )
+
+    if NOW < end or NOW.hour >= ORB_END:
+        return None
+
+    session = [
+        x for x in c
+        if start <= x[0] < end
+    ]
+
+    expected = (ASIA_END-ASIA_START)*4
+
+    if len(session) != expected:
+        return None
+
+    return (
+        max(x[2] for x in session),
+        min(x[3] for x in session),
+        end
+    )
+
+
+# ==========================================
+# BREAKOUT AND RETEST
+# ==========================================
+
+def breakout_retest(c, side, level, a, start=None):
+    p = c[-1][4]
+    o = c[-1][1]
+
+    if side*(p-o) <= 0:
+        return False
+
+    if side*(p-level) < .05*a:
+        return False
+
+    if side*(p-level) > 1.5*a:
+        return False
+
+    wick = c[-1][3 if side == 1 else 2]
+
+    if abs(wick-level) > .35*a:
+        return False
+
+    for i in range(len(c)-6, len(c)-1):
+        if start and c[i][0] < start:
+            continue
+
+        if (
+            side*(c[i-1][4]-level) <= 0
+            and side*(c[i][4]-level) > .10*a
+        ):
+            if all(
+                side*(x[4]-level) >= -.15*a
+                for x in c[i+1:]
+            ):
+                return True
+
+    return False
+
+
+# ==========================================
+# THREE INDEPENDENT STRATEGIES
+# ==========================================
+
+def entry_setup(side, data, frames):
+    m = data['M15']
+
+    f15 = frames['M15']
+    f30 = frames['M30']
+    h1 = frames['H1']
+    h4 = frames['H4']
+
+    a = f15['atr']
+    p = m[-1][4]
+    o = m[-1][1]
+
+    if a <= 0:
+        return None
+
+    label = 'BUY' if side == 1 else 'SELL'
+
+    confirmation = (
+        side*(p-o) > 0
+        and side*(p-m[-2][4]) > 0
+        and abs(p-o) >= .20*a
+    )
+
+    trend = (
+        h1['trend'] == side
+        and side*h4['momentum'] > 0
+    )
+
+    di_ok = (
+        side*(h1['pdi']-h1['mdi']) > 0
+    )
+
+    strong = h1['adx'] >= ADX_MIN
+
+    pullback = any(
+        side*(x[4]-f15['ema20']) <= .35*a
+        for x in m[-5:-1]
+    )
+
+    oscillator_ok = (
+        f15['rsi'] < 75
+        if side == 1
+        else f15['rsi'] > 25
+    )
+
+    strategies = {}
+
+    # STRATEGY 1: QUANT MOMENTUM
+
+    strategies['QUANT MOMENTUM'] = (
+        ENABLE_MOMENTUM
+        and trend
+        and strong
+        and di_ok
+        and confirmation
+        and pullback
+        and oscillator_ok
+        and side*f30['momentum'] > 0
+        and side*(p-f15['ema20']) > 0
+    )
+
+    # STRATEGY 2: DONCHIAN BREAKOUT
+
+    reference = m[:-6]
+
+    upper, lower = donchian(reference)
+
+    level = upper if side == 1 else lower
+
+    strategies['DONCHIAN BREAKOUT'] = (
+        ENABLE_DONCHIAN
+        and confirmation
+        and h1['adx'] >= 20
+        and side*f30['momentum'] > 0
+        and breakout_retest(
+            m, side, level, a
+        )
+    )
+
+    # STRATEGY 3: SESSION ORB
+
+    session = asia_range(m)
+
+    orb = False
+
+    if session:
+        upper, lower, end = session
+
+        level = upper if side == 1 else lower
+
+        orb = (
+            confirmation
+            and side*f30['momentum'] > 0
+            and breakout_retest(
+                m, side, level, a, end
+            )
+        )
+
+    strategies['SESSION ORB'] = (
+        ENABLE_ORB and orb
+    )
+
+    # ADDITIONAL LIQUIDITY INFORMATION
+
+    sweep15 = liquidity_sweep(m, side)
+
+    sweep30 = liquidity_sweep(
+        data['M30'], side
+    )
+
+    active = [
+        name for name, valid in strategies.items()
+        if valid
+    ]
+
+    print(f'=== {label} ===')
+    print(f'TREND ALIGNMENT: {trend}')
+    print(f'ADX FILTER: {strong}')
+    print(f'DI FILTER: {di_ok}')
+    print(f'CONFIRMATION: {confirmation}')
+    print(f'SWEEP M15: {sweep15}')
+    print(f'SWEEP M30: {sweep30}')
+
+    for name, valid in strategies.items():
+        print(f'{name}: {valid}')
+
+    if not active:
+        return None
+
+    score = (
+        len(active)*2
+        + int(trend)
+        + int(strong)
+        + int(di_ok)
+        + int(sweep15)
+        + int(sweep30)
+    )
+
+    return {
+        'side': side,
+        'strategies': active,
+        'score': score,
+        'sweep15': sweep15,
+        'sweep30': sweep30
+    }
+
+
+# ==========================================
+# RISK AND TARGETS
+# ==========================================
+
+def build_trade(setup, data, frames, quote):
+    side = setup['side']
+    p = round(quote, 2)
+
+    m = data['M15']
+    a = frames['M15']['atr']
+
+    if a <= 0:
+        return None
+
+    anchor = (
+        min(x[3] for x in m[-6:])
+        if side == 1
+        else max(x[2] for x in m[-6:])
+    )
+
+    sl = round(
+        anchor-side*SL_BUFFER_ATR*a, 2
+    )
+
+    distance = side*(p-sl)
+
+    if distance < .75*a:
+        sl = round(p-side*.75*a, 2)
+        distance = side*(p-sl)
+
+    if distance <= 0 or distance > MAX_SL_ATR*a:
+        print('BLOCKED: invalid stop distance')
+        return None
+
+    # Opposing zone protection
+
+    if ENABLE_ZONE_FILTER:
+        for tf in ('M30', 'H1', 'H4'):
+            for z in market_zones(data[tf]):
+                if z['side'] != -side:
+                    continue
+
+                if z['low'] <= p <= z['high']:
+                    print(
+                        f'BLOCKED: opposing {tf} '
+                        f'{z["type"]}'
+                    )
+                    return None
+
+                edge = (
+                    z['low']
+                    if side == 1
+                    else z['high']
+                )
+
+                if 0 < side*(edge-p) < .5*distance:
+                    print(
+                        f'BLOCKED: near opposing {tf} zone'
+                    )
+                    return None
+
+    # Structural targets
+
+    candidates = []
+
+    for tf in ('M15', 'M30', 'H1', 'H4'):
+        highs, lows = pivots(data[tf])
+
+        candidates.extend(
+            highs if side == 1 else lows
+        )
+
+    candidates = sorted(
+        set(
+            round(x-side*.10*a, 2)
+            for x in candidates
+            if .75*distance <= side*(x-p) <= 5*distance
+        ),
+        reverse=side == -1
+    )
+
+    levels = []
+
+    for x in candidates:
+        if (
+            not levels
+            or abs(x-levels[-1]) >= .30*a
+        ):
+            levels.append(x)
+
+    # Select 3-5 structural targets.
+    # No fabricated distant targets.
+
+    from itertools import combinations
+
+    for count in range(
+        min(MAX_TARGETS, len(levels)),
+        MIN_TARGETS-1,
+        -1
+    ):
+        units = math.floor(
+            MAX_RISK /
+            (distance*CONTRACT*count*LOT_STEP)
+        )
+
+        lot = round(units*LOT_STEP, 2)
+
+        risk = distance*CONTRACT*lot*count
+
+        while risk > MAX_RISK and lot >= LOT_STEP:
+            lot = round(lot-LOT_STEP, 2)
+            risk = distance*CONTRACT*lot*count
+
+        if lot < LOT_STEP or risk <= 0:
+            continue
+
+        best = None
+        best_rank = None
+
+        for targets in combinations(
+            levels[:18], count
+        ):
+            profit = sum(
+                abs(x-p)*CONTRACT*lot
+                for x in targets
+            )
+
+            rr = profit/risk
+
+            if rr < MIN_RR:
+                continue
+
+            rank = (
+                abs(targets[-1]-p),
+                abs(rr-MIN_RR)
+            )
+
+            if best_rank is None or rank < best_rank:
+                best_rank = rank
+
+                best = {
+                    'targets': targets,
+                    'profit': profit,
+                    'rr': rr
+                }
+
+        if best:
+            return {
+                **setup,
+                **best,
+                'entry': p,
+                'sl': sl,
+                'lot': lot,
+                'risk': risk,
+                'total_lot': round(lot*count, 2)
+            }
+
+    print('BLOCKED: insufficient structural targets or RR')
+
+    return None
+
+
+# ==========================================
+# TELEGRAM SIGNAL
+# ==========================================
+
+def signal_message(trade, frames, stamp):
+    side = trade['side']
+
+    direction = (
+        '🟢 BUY' if side == 1 else '🔴 SELL'
+    )
+
+    p = trade['entry']
+    lot = trade['lot']
+
+    msg = (
+        f'🏆 {VERSION}\n\n'
+        f'{direction} XAUUSD\n'
+        f'🚀 ENTRY: {p:.2f}\n'
+        f'🛑 SL: {trade["sl"]:.2f}\n\n'
+    )
+
+    for i, target in enumerate(
+        trade['targets'], 1
+    ):
+        profit = abs(target-p)*lot*CONTRACT
+
+        msg += (
+            f'TP{i}: {target:.2f} | '
+            f'{lot:.2f} lot | ${profit:.2f}\n'
+        )
+
+    msg += (
+        f'\nTOTAL LOT: {trade["total_lot"]:.2f}'
+        f'\nRISK: ${trade["risk"]:.2f}'
+        f'\nRISK %: {trade["risk"]/BALANCE*100:.2f}%'
+        f'\nALL TP: ${trade["profit"]:.2f}'
+        f'\nRR: 1:{trade["rr"]:.2f}'
+        f'\nSCORE: {trade["score"]}'
+        '\n\nSTRATEGIES:\n'
+    )
+
+    msg += '\n'.join(trade['strategies'])
+
+    h1 = frames['H1']
+    h4 = frames['H4']
+    f15 = frames['M15']
+
+    msg += (
+        f'\n\nADX H1: {h1["adx"]:.2f}'
+        f'\n+DI H1: {h1["pdi"]:.2f}'
+        f'\n-DI H1: {h1["mdi"]:.2f}'
+        f'\nRSI M15: {f15["rsi"]:.2f}'
+        f'\nATR M15: {f15["atr"]:.2f}'
+        f'\nMOMENTUM H4: {h4["momentum"]:.2f}%'
+        f'\nSWEEP M15: {trade["sweep15"]}'
+        f'\nSWEEP M30: {trade["sweep30"]}'
+    )
+
+    if ENABLE_BREAKEVEN:
+        msg += '\n\nПосле TP1: вручную в безубыток'
+
+    astana = datetime.now(
+        timezone.utc
+    ).astimezone(ASTANA)
+
+    msg += (
+        f'\nQUOTE UTC: {stamp:%H:%M:%S}'
+        '\n\nDEMO / TEST SIGNAL'
+        f'\nАстана: {astana:%d.%m.%Y %H:%M}'
+    )
+
+    return msg
+
+
+# ==========================================
+# MAIN ENGINE
 # ==========================================
 
 def main():
     print(VERSION)
 
-    if NOW.weekday() == 5 or (
-        NOW.weekday() == 6 and NOW.hour < 22
-    ):
+    print(f'BALANCE: ${BALANCE}')
+    print(f'MAX RISK: ${MAX_RISK}')
+    print(f'MIN RR: 1:{MIN_RR}')
+
+    if NOW.weekday() == 5:
         print('Weekend')
         return
 
-    m = candles('15min', 15)
-    bar_time = m[-1][0]
+    if NOW.weekday() == 6 and NOW.hour < 22:
+        print('Weekend')
+        return
 
     data = {
-        'M15': m,
+        'M15': candles('15min', 15),
         'M30': candles('30min', 30),
         'H1': candles('1h', 60),
         'H4': candles('4h', 240)
     }
 
-    frames = {}
+    frames = {
+        tf: frame(c)
+        for tf, c in data.items()
+    }
 
-    for tf, c in data.items():
-        s = frames[tf] = smart_money(c)
-
-        trend = {
-            1: 'BUY',
-            -1: 'SELL',
-            0: 'NEUTRAL'
-        }[s['trend']]
+    for tf, f in frames.items():
+        trend = (
+            'BUY' if f['trend'] == 1 else 'SELL'
+        )
 
         print(
             f'{tf}: TREND={trend} '
-            f'OB={sum(z["type"]=="OB" for z in s["zones"])} '
-            f'FVG={sum(z["type"]=="FVG" for z in s["zones"])} '
-            f'IFVG={sum(z["type"]=="IFVG" for z in s["zones"])} '
-            f'LIQ={len(s["pools"])}'
+            f'PRICE={f["price"]:.2f} '
+            f'ADX={f["adx"]:.2f} '
+            f'RSI={f["rsi"]:.2f} '
+            f'MOMENTUM={f["momentum"]:.2f}%'
         )
 
-    values = [r[4] for r in m]
-    strength = rsi(values)
-    k = stochastic(m)
+        for z in market_zones(data[tf]):
+            label = (
+                'BUY' if z['side'] == 1 else 'SELL'
+            )
 
-    print(
-        f'PRICE: {values[-1]:.2f}\n'
-        f'RSI M15: {strength:.2f}\n'
-        f'STOCH M15: {k:.2f}\n'
-        f'ATR M15: {frames["M15"]["atr"]:.2f}'
-    )
-
-    print(
-        'PRECHECK: closed M15 price; '
-        'not an executable quote'
-    )
-
-    zone_report(frames, values[-1], m)
+            print(
+                f'{tf} {label} {z["type"]}: '
+                f'{z["low"]:.2f}-{z["high"]:.2f}'
+            )
 
     candidates = []
 
     for side in (1, -1):
         setup = entry_setup(
-            side, frames, m, values[-1]
+            side, data, frames
         )
 
-        label = 'BUY' if side == 1 else 'SELL'
-
-        if setup is None:
-            print(
-                f'PRECHECK {label}: no qualifying strategy'
-            )
-
-        elif setup['score'] < MIN_SCORE:
-            print(
-                f'PRECHECK {label}: '
-                f'SCORE {setup["score"]} < {MIN_SCORE}'
-            )
-
-        else:
-            candidates.append(side)
-
-            print(
-                f'PRECHECK {label}: '
-                f'candidate SCORE {setup["score"]}'
-            )
+        if setup:
+            candidates.append(setup)
 
     if not candidates:
-        print(
-            'NO SIGNAL: no qualifying preliminary setup; '
-            'quote not requested'
-        )
+        print('NO SIGNAL: waiting for quant setup')
         return
 
-    if state.get('bar') == bar_time.isoformat():
+    bar = data['M15'][-1][0].isoformat()
+
+    if state.get('bar') == bar:
         print('NO SIGNAL: already sent for this bar')
         return
 
@@ -1446,71 +1149,34 @@ def main():
             print('NO SIGNAL: cooldown')
             return
 
-    try:
-        quote, quote_time = fresh_quote()
+    quote, stamp = fresh_quote()
 
-    except (
-        RuntimeError,
-        KeyError,
-        ValueError,
-        TypeError,
-        ProviderLimit,
-        urllib.error.URLError,
-        TimeoutError
-    ) as e:
-        print(
-            f'NO SIGNAL: quote unavailable '
-            f'({type(e).__name__})'
-        )
-        return
+    close = data['M15'][-1][4]
+    a = frames['M15']['atr']
 
-    print('LIVE QUOTE ZONE RECHECK')
-
-    zone_report(frames, quote, m)
-
-    if (
-        abs(quote-values[-1])
-        > .35*frames['M15']['atr']
-    ):
-        print(
-            'BLOCKED: quote moved too far '
-            'from closed M15 confirmation'
-        )
+    if abs(quote-close) > MAX_ENTRY_DRIFT_ATR*a:
+        print('BLOCKED: quote moved too far')
         return
 
     trades = []
 
-    for side in candidates:
-        setup = entry_setup(side, frames, m, quote)
+    for setup in candidates:
+        trade = build_trade(
+            setup, data, frames, quote
+        )
 
-        if setup is None:
-            print(
-                f'BLOCKED: {side} setup invalid '
-                'at fresh quote'
-            )
-            continue
-
-        if setup['score'] < MIN_SCORE:
-            print(
-                f'BLOCKED: SCORE '
-                f'{setup["score"]} < {MIN_SCORE}'
-            )
-            continue
-
-        trade = build_trade(setup, frames, m, quote)
-
-        if trade is not None:
+        if trade:
             trades.append(trade)
 
     if not trades:
-        print('No qualifying setup')
+        print('NO SIGNAL: risk or target filter')
         return
 
     if (
         len(trades) == 2
         and trades[0]['score'] == trades[1]['score']
     ):
-        print('Conflicting BUY/SELL setups')
+        print('BLOCKED: conflicting directions')
         return
 
     trade = max(
@@ -1519,89 +1185,37 @@ def main():
     )
 
     if (
-        trade['score'] < MIN_SCORE
+        trade['risk'] > MAX_RISK
         or trade['rr'] < MIN_RR
-        or trade['risk'] > MAX_RISK
     ):
+        print('BLOCKED: final risk check')
         return
 
-    direction = (
-        '🟢 BUY'
-        if trade['side'] == 1
-        else '🔴 SELL'
-    )
-
-    p, sl, lot, risk, profit, rr = (
-        trade[x]
-        for x in (
-            'entry', 'sl', 'lot',
-            'risk', 'profit', 'rr'
-        )
-    )
-
-    astana = datetime.now(timezone.utc).astimezone(
-        timezone(timedelta(hours=5))
-    )
-
-    msg = (
-        f'🏆 {VERSION}\n\n'
-        f'{direction} XAUUSD\n'
-        f'🚀 ENTRY: {p:.2f}\n'
-        f'🛑 SL: {sl:.2f}\n\n'
-    )
-
-    for i, x in enumerate(trade['targets'], 1):
-        msg += (
-            f'TP{i}: {x:.2f} | '
-            f'{lot:.2f} lot | '
-            f'${abs(x-p)*lot*CONTRACT:.2f}\n'
-        )
-
-    msg += (
-        f'\nTARGETS: {trade["target_count"]}'
-        f'\nTOTAL LOT: {trade["total_lot"]:.2f}'
-        f'\nRISK: ${risk:.2f}'
-        f'\nRISK %: {risk/BALANCE*100:.2f}%'
-        f'\nALL TP: ${profit:.2f}'
-        f'\nRR: 1:{rr:.2f}'
-        f'\nSCORE: {trade["score"]}'
-        f'\n\nSTRATEGIES:\n'
-    )
-
-    msg += '\n'.join(trade['strategies'])
-
-    msg += (
-        f'\n\nRSI M15: {strength:.2f}'
-        f'\nSTOCH M15: {k:.2f}'
-        f'\nSWEEP: {"YES" if trade["swept"] else "NO"}'
-        f'\nOTE: {"YES" if trade["ote"] else "NO"}'
-    )
-
-    for z in trade['zones'][:3]:
-        msg += (
-            f'\n{z["tf"]} {z["type"]} {z["grade"]}: '
-            f'{z["bottom"]:.2f}-{z["top"]:.2f}'
-        )
-
-    msg += (
-        f'\nQUOTE UTC: {quote_time:%H:%M:%S}'
-        ' | Twelve Data'
-        '\n\nПосле TP1: вручную в безубыток'
-        '\n\nDEMO / TEST SIGNAL'
-        f'\nАстана: {astana:%d.%m.%Y %H:%M}'
+    msg = signal_message(
+        trade, frames, stamp
     )
 
     send(msg)
 
     state.update(
         version=VERSION,
-        last=NOW.isoformat(),
-        bar=bar_time.isoformat()
+        bar=bar,
+        last=datetime.now(timezone.utc).isoformat()
     )
+
+    # Signal count, not realized profit statistics.
+
+    stats = state.setdefault(
+        'v14_signal_stats', {}
+    )
+
+    for strategy in trade['strategies']:
+        stats[strategy] = stats.get(strategy, 0)+1
 
     save(STATE, state)
 
     print('TELEGRAM SIGNAL SENT')
+    print(f'SIGNAL COUNTS: {stats}')
 
 
 # ==========================================
@@ -1615,10 +1229,25 @@ if __name__ == '__main__':
     except (ProviderLimit, StaleData) as e:
         print(f'SKIP: {e}')
 
-    except (TimeoutError, urllib.error.URLError) as e:
+    except (
+        TimeoutError,
+        urllib.error.URLError
+    ) as e:
         print(
-            f'SKIP: network error ({type(e).__name__})'
+            f'SKIP: network error '
+            f'({type(e).__name__})'
         )
+
+    except (
+        RuntimeError,
+        ValueError,
+        KeyError,
+        TypeError
+    ) as e:
+        print(
+            f'ERROR: {type(e).__name__}'
+        )
+        raise SystemExit(1)
 
     finally:
         save(CACHE, cache)
