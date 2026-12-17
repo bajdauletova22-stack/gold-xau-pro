@@ -3,7 +3,7 @@ from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from itertools import combinations
 
-VERSION = 'GOLD XAU PRO V13.2 SMART MONEY ENGINE'
+VERSION = 'GOLD XAU PRO V13.3 ZONE ENGINE'
 BALANCE = 10000
 CONTRACT = 100
 LOT_STEP = 0.01
@@ -199,7 +199,7 @@ def smart_money(c):
 def recent_events(s,side,text,age=3):
     return [e for e in s['events'] if e['side']==side and text in e['type'] and s['index']-e['i']<=age]
 
-def entry_setup(side,frames,m):
+def entry_setup(side,frames,m,quote):
     s5,s15,s30,h1,h4=(frames[k] for k in ('M5','M15','M30','H1','H4'))
     p,previous=m[-1][4],m[-2][4]; a=s5['atr']
     if a<=0: return None
@@ -218,7 +218,7 @@ def entry_setup(side,frames,m):
             if tf=='M5' and z['i']>=s['index']: continue
             hit=any(r[3]<=z['top'] and r[2]>=z['bottom'] for r in m[-3:])
             valid=p>=z['bottom'] if side==1 else p<=z['top']
-            if hit and valid: touched.append({**z,'tf':tf})
+            if hit and valid and side*(quote-(z['bottom'] if side==1 else z['top']))>=0: touched.append({**z,'tf':tf})
     ote_hit=any(s['trend']==side and s['ote'] is not None and s['ote'][0]<=p<=s['ote'][1] for s in (s5,s15,s30))
     broken_levels=[]
     for s in (s15,s30):
@@ -252,8 +252,8 @@ def entry_setup(side,frames,m):
     score=len(active)*2+sum(int(s['trend']==side) for s in (h1,h4,s15))+int(swept)+int(ote_hit)+int(any(z['type']=='OB' and z['grade']=='A' for z in touched))
     return dict(side=side,strategies=active,score=score,zones=touched,swept=swept,ote=ote_hit)
 
-def build_trade(setup,frames,m):
-    side=setup['side']; p=round(m[-1][4],2); a=frames['M15']['atr']; label='BUY' if side==1 else 'SELL'
+def build_trade(setup,frames,m,quote):
+    side=setup['side']; p=round(quote,2); a=frames['M15']['atr']; label='BUY' if side==1 else 'SELL'
     if a<=0: return None
     anchors=[r[3 if side==1 else 2] for r in m[-6:]]
     for z in setup['zones']:
@@ -293,16 +293,42 @@ def build_trade(setup,frames,m):
     print(f'{label}: no valid target combination')
     return None
 
+def fresh_quote():
+    # A timestamped quote is required; never substitute a candle close silently.
+    query=urllib.parse.urlencode({'symbol':'XAU/USD','interval':'1min','timezone':'UTC','apikey':os.environ['TWELVE_DATA_API_KEY']})
+    obj=request('https://api.twelvedata.com/quote?'+query)
+    p=float(obj['close']); stamp=datetime.fromtimestamp(int(obj['timestamp']),timezone.utc)
+    age=(datetime.now(timezone.utc)-stamp).total_seconds()
+    if not math.isfinite(p) or p<=0 or not -10<=age<=120:
+        raise RuntimeError('Quote stale or invalid')
+    if str(obj.get('is_market_open','true')).lower()=='false': raise RuntimeError('Market closed')
+    print(f'QUOTE: {p:.2f} | UTC {stamp.isoformat()} | AGE {age:.0f}s | Twelve Data')
+    return p,stamp
+
+def zone_report(frames,p,m):
+    for side in (1,-1):
+        label='BUY' if side==1 else 'SELL'
+        print(f'=== {label} ZONES ===')
+        count=0
+        for tf,s in frames.items():
+            for z in sorted(s['zones'],key=lambda z:max(z['bottom']-p,p-z['top'],0)):
+                if z['side']!=side: continue
+                lo,hi=z['bottom'],z['top']
+                invalid=p<lo if side==1 else p>hi
+                inside=lo<=p<=hi
+                dist=max(lo-p,p-hi,0)
+                hit=m[-1][3]<=hi and m[-1][2]>=lo
+                reaction=hit and side*(m[-1][4]-m[-1][1])>0 and side*(m[-1][4]-m[-2][4])>0
+                status='BREACHED (QUOTE)' if invalid else 'INSIDE' if inside else 'OUTSIDE'
+                print(f'{tf} {z["type"]} {z["grade"]}: {lo:.2f}-{hi:.2f} | {status} | DIST={dist:.2f} | M5 REACTION={reaction} | PREVIOUS TOUCH={z["touched"]}')
+                count+=1
+        print(f'{label} ZONES TOTAL: {count}')
+
 def main():
     print(VERSION)
     if NOW.weekday()==5 or (NOW.weekday()==6 and NOW.hour<22): print('Weekend'); return
     m=candles('5min',5); bar_time=m[-1][0]
     if NOW-bar_time>timedelta(minutes=12): print('Stale M5 market data'); return
-    if state.get('bar')==bar_time.isoformat(): print('Signal already sent for this bar'); return
-    if state.get('last'):
-        last=datetime.fromisoformat(state['last'])
-        if last.tzinfo is None: last=last.replace(tzinfo=timezone.utc)
-        if NOW-last<timedelta(minutes=COOLDOWN): print('Signal cooldown'); return
     data={'M5':m,'M15':candles('15min',15),'M30':candles('30min',30),'H1':candles('1h',60),'H4':candles('4h',240)}
     frames={}
     for tf,c in data.items():
@@ -310,14 +336,35 @@ def main():
         print(f'{tf}: TREND={trend} OB={sum(z["type"]=="OB" for z in s["zones"])} FVG={sum(z["type"]=="FVG" for z in s["zones"])} IFVG={sum(z["type"]=="IFVG" for z in s["zones"])} LIQ={len(s["pools"])}')
     values=[r[4] for r in m]; strength=rsi(values); k=stochastic(m)
     print(f'PRICE: {values[-1]:.2f}\nRSI M5: {strength:.2f}\nSTOCH M5: {k:.2f}\nATR M15: {frames["M15"]["atr"]:.2f}')
+    # Report zones even when no entry qualifies or cooldown is active.
+    # 462 candle refreshes + up to 216 quote calls/day = 678 nominal.
+    # Three five-minute slots per hour are diagnostics only to conserve credits.
+    if NOW.minute//5 in (3,7,11):
+        print('QUOTE SKIPPED: budget slot; M5 close diagnostics only; no entry')
+        zone_report(frames,values[-1],m)
+        return
+    try:
+        quote,quote_time=fresh_quote()
+    except (RuntimeError,KeyError,ValueError,TypeError,ProviderLimit,urllib.error.URLError,TimeoutError) as e:
+        print(f'QUOTE UNAVAILABLE: {type(e).__name__}; zones below use M5 close only; signals blocked')
+        zone_report(frames,values[-1],m)
+        return
+    zone_report(frames,quote,m)
+    if abs(quote-values[-1])>.35*frames['M5']['atr']:
+        print('BLOCKED: quote moved too far from closed M5 confirmation'); return
+    if state.get('bar')==bar_time.isoformat(): print('Signal already sent for this bar'); return
+    if state.get('last'):
+        last=datetime.fromisoformat(state['last'])
+        if last.tzinfo is None: last=last.replace(tzinfo=timezone.utc)
+        if NOW-last<timedelta(minutes=COOLDOWN): print('Signal cooldown'); return
     trades=[]
     for side in (1,-1):
-        setup=entry_setup(side,frames,m)
+        setup=entry_setup(side,frames,m,quote)
         if setup is None: continue
         if setup['score'] < MIN_SCORE:
             print(f'BLOCKED: {"BUY" if side==1 else "SELL"} SCORE {setup["score"]} < {MIN_SCORE}')
             continue
-        trade=build_trade(setup,frames,m)
+        trade=build_trade(setup,frames,m,quote)
         if trade is not None: trades.append(trade)
     if not trades: print('No qualifying setup'); return
     if len(trades)==2 and trades[0]['score']==trades[1]['score']: print('Conflicting BUY/SELL setups'); return
@@ -331,6 +378,7 @@ def main():
     msg+=f'\nTARGETS: {trade["target_count"]}\nTOTAL LOT: {trade["total_lot"]:.2f}\nRISK: ${risk:.2f}\nRISK %: {risk/BALANCE*100:.2f}%\nALL TP: ${profit:.2f}\nRR: 1:{rr:.2f}\nSCORE: {trade["score"]}\n\nSTRATEGIES:\n'+'\n'.join(trade['strategies'])
     msg+=f'\n\nRSI M5: {strength:.2f}\nSTOCH M5: {k:.2f}\nSWEEP: {"YES" if trade["swept"] else "NO"}\nOTE: {"YES" if trade["ote"] else "NO"}'
     for z in trade['zones'][:3]: msg+=f'\n{z["tf"]} {z["type"]} {z["grade"]}: {z["bottom"]:.2f}-{z["top"]:.2f}'
+    msg+=f'\nQUOTE UTC: {quote_time:%H:%M:%S} | Twelve Data'
     msg+=f'\n\nПосле TP1: вручную в безубыток\n\nDEMO / TEST SIGNAL\nАстана: {astana:%d.%m.%Y %H:%M}'
     send(msg); state.update(version=VERSION,last=NOW.isoformat(),bar=bar_time.isoformat()); save(STATE,state)
     print('TELEGRAM SIGNAL SENT')
