@@ -1,5 +1,4 @@
 name: BTC PRO V22 DEMO
-
 on:
   workflow_dispatch:
   schedule:
@@ -31,19 +30,15 @@ jobs:
         env:
           TOKEN: ${{ secrets.BTC_TOKEN || secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN }}
           CHAT: ${{ secrets.BTC_CHAT_ID || secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID }}
-
         shell: python
         run: |
           import math,time,os,json,sys
-          import urllib.request,urllib.parse
           from datetime import datetime,timezone,timedelta
           from pathlib import Path
           from typing import NamedTuple
-
           AST=timezone(timedelta(hours=5))
           H=3600
           D=86400
-
           SPREAD=17.11
           SLIP=5.0
           BUDGET=100
@@ -54,119 +49,47 @@ jobs:
               l:float
               c:float
 
-          def slot(t):
-              return (t+18000)//28800
+          def slot(t):return (t+18000)//28800
 
           def fmt(t):
-              return datetime.fromtimestamp(
-                  t,AST
-              ).strftime('%d.%m.%Y %H:%M')
+              return datetime.fromtimestamp(t,AST).strftime('%d.%m.%Y %H:%M')
 
           def valid(b):
-              return 0<b.l<=min(b.o,b.c)<=max(
-                  b.o,b.c
-              )<=b.h<1e8
+              return 0<b.l<=min(b.o,b.c)<=max(b.o,b.c)<=b.h<1e8
 
           def hour_data(book,t):
               try:
-                  bars=[
-                      book[i*H]
-                      for i in range(t//H-31,t//H)
-                  ]
+                  bars=[book[i*H] for i in range(t//H-31,t//H)]
               except KeyError:
                   return None
-
-              a=sum(
-                  max(v.h,u.c)-min(v.l,u.c)
-                  for u,v in zip(bars,bars[1:])
-              )/30
-
+              a=sum(max(v.h,u.c)-min(v.l,u.c) for u,v in zip(bars,bars[1:]))/30
               recent=bars[-24:]
-
-              fast=sum(
-                  v.c for v in recent[-8:]
-              )/8
-
-              slow=sum(
-                  v.c for v in recent
-              )/24
-
-              return (
-                  a,
-                  fast-slow,
-                  max(v.h for v in recent),
-                  min(v.l for v in recent)
-              )
+              fast=sum(v.c for v in recent[-8:])/8
+              slow=sum(v.c for v in recent)/24
+              return a,fast-slow,max(v.h for v in recent),min(v.l for v in recent)
 
           def propose(t,bid,sp,h,slip=SLIP,delay=60):
-              if not h:
-                  return
-
+              if not h:return
               a,trend,high,low=h
-
-              if not 0<sp<=min(50,.15*a) or not trend:
-                  return
-
+              if not 0<sp<=min(50,.15*a) or not trend:return
               d=1 if trend>0 else -1
               level=high if d==1 else low
-
-              if not 0<=d*(level-bid)<=2*a:
-                  return
-
-              trigger=round(
-                  level+d*.08*a+
-                  (sp if d==1 else 0),2
-              )
-
-              stop=round(
-                  trigger-d*
-                  (1.55 if d==1 else 1.65)*a,2
-              )
-
+              if not 0<=d*(level-bid)<=2*a:return
+              trigger=round(level+d*.08*a+(sp if d==1 else 0),2)
+              stop=round(trigger-d*(1.55 if d==1 else 1.65)*a,2)
               risk=abs(trigger-stop)+2*slip
-
-              qty=math.floor(
-                  100*BUDGET/risk
-              )/100
-
+              qty=math.floor(100*BUDGET/risk)/100
               expiry=(slot(t)+1)*28800-18000
-
-              if (
-                  qty<.01 or
-                  min(stop,trigger)<=0 or
-                  expiry-t<1800
-              ):
-                  return
-
+              if qty<.01 or min(stop,trigger)<=0 or expiry-t<1800:return
               return dict(
-                  t=t,
-                  slot=slot(t),
-                  expires=expiry,
-                  active=t+delay,
-                  side=d,
-                  trigger=trigger,
-                  initial=stop,
-                  stop=stop,
-                  atr=a,
-                  sp=sp,
-                  slip=slip,
-                  qty=qty,
-                  risk=risk*qty,
-                  swap=0.,
-                  moves=0,
-                  entry=None,
-                  when=None,
-                  last=t,
-                  level=level
-              )
-
-          def finish(p,t,price):
-              p['exit']=t
-              p['price']=round(price,2)
-              p['net']=(
-                  (p['price']-p['entry'])*
-                  p['side']*p['qty']-
-                  p['swap']
+                  t=t,slot=slot(t),expires=expiry,
+                  active=t+delay,side=d,
+                  trigger=trigger,initial=stop,
+                  stop=stop,atr=a,sp=sp,
+                  slip=slip,qty=qty,
+                  risk=risk*qty,swap=0.,
+                  moves=0,entry=None,
+                  when=None,last=t,level=level
               )
 
           def advance(p,t,b,h):
@@ -175,195 +98,103 @@ jobs:
               slip=p['slip']
 
               if p['entry'] is None:
-                  if t>=p['expires']:
-                      return 'expired'
-
-                  if t<p['active']:
-                      return
-
+                  if t>=p['expires']:return 'expired'
+                  if t<p['active']:return
                   offset=sp if d==1 else 0.
-
-                  if d*(
-                      (b.h if d==1 else b.l)
-                      +offset-p['trigger']
-                  )<0:
-                      return
-
-                  p['entry']=round(
-                      d*max(
-                          d*p['trigger'],
-                          d*(b.o+offset)
-                      )+d*slip,2
-                  )
-
+                  if d*((b.h if d==1 else b.l)+offset-p['trigger'])<0:return
+                  p['entry']=round(d*max(d*p['trigger'],d*(b.o+offset))+d*slip,2)
                   p['when']=t
                   p['best']=d*p['entry']
 
               elif d==1:
                   rollover=p['last']//D*D+22*H
-
-                  if rollover<=p['last']:
-                      rollover+=D
-
+                  if rollover<=p['last']:rollover+=D
                   while rollover<=t:
                       wd=(rollover//D+3)%7
-
-                      p['swap']+=(
-                          b.o*p['qty']*.20/360*
-                          (1,1,1,1,3,0,0)[wd]
-                      )
-
+                      p['swap']+=b.o*p['qty']*.20/360*(1,1,1,1,3,0,0)[wd]
                       rollover+=D
 
               p['last']=t
-
               offset=sp if d<0 else 0
-
-              adverse=(
-                  b.l if d==1 else b.h
-              )+offset
+              adverse=(b.l if d==1 else b.h)+offset
 
               if d*(adverse-p['stop'])<=0:
-
-                  px=(
-                      d*p['stop']
-                      if p['when']==t
-                      else min(
-                          d*p['stop'],
-                          d*(b.o+offset)
-                      )
-                  )
-
+                  px=d*p['stop'] if p['when']==t else min(d*p['stop'],d*(b.o+offset))
                   finish(p,t,d*px-d*slip)
                   return 'closed'
 
-              p['best']=max(
-                  p['best'],
-                  d*((b.h if d==1 else b.l)+offset)
-              )
-
+              p['best']=max(p['best'],d*((b.h if d==1 else b.l)+offset))
               a=h[0] if h and h[0]>0 else p['atr']
 
               if p['best']-d*p['entry']>=.8*p['atr']:
-
-                  new=round(
-                      max(
-                          d*p['entry'],
-                          p['best']-1.1*a
-                      ),2
-                  )
-
+                  new=round(max(d*p['entry'],p['best']-1.1*a),2)
                   if new>d*p['stop']:
                       p['stop']=d*new
                       p['moves']+=1
 
+          def finish(p,t,price):
+              p['exit']=t
+              p['price']=round(price,2)
+              p['net']=(p['price']-p['entry'])*p['side']*p['qty']-p['swap']
+
+          import urllib.request,urllib.parse
+
           def send(msg,token,chat):
               print(msg,flush=True)
-
-              body=urllib.parse.urlencode(
-                  dict(chat_id=chat,text=msg)
-              ).encode()
-
-              url=(
-                  'https://api.telegram.org/bot'
-                  +token+'/sendMessage'
-              )
-
-              with urllib.request.urlopen(
-                  url,body,timeout=12
-              ) as r:
-                  if not json.load(r)['ok']:
-                      raise RuntimeError('Telegram')
+              if token:
+                  body=urllib.parse.urlencode(dict(chat_id=chat,text=msg)).encode()
+                  url='https://api.telegram.org/bot'+token+'/sendMessage'
+                  with urllib.request.urlopen(url,body,timeout=12) as r:
+                      if not json.load(r)['ok']:
+                          raise RuntimeError('Telegram')
 
           def market(route,**args):
-              query=urllib.parse.urlencode(
-                  dict(pair='XBTUSD',**args)
-              )
-
-              url=(
-                  'https://api.kraken.com/0/public/'
-                  +route+'?'+query
-              )
-
-              with urllib.request.urlopen(
-                  url,timeout=12
-              ) as r:
+              query=urllib.parse.urlencode(dict(pair='XBTUSD',**args))
+              url='https://api.kraken.com/0/public/'+route+'?'+query
+              with urllib.request.urlopen(url,timeout=12) as r:
                   obj=json.load(r)
-
-              if obj['error']:
-                  raise ValueError('Kraken')
-
-              rows,=[
-                  v for k,v in obj['result'].items()
-                  if k!='last'
-              ]
-
+              if obj['error']:raise ValueError('Kraken')
+              rows,=[v for k,v in obj['result'].items() if k!='last']
               return rows
 
           def quote(row,now):
               ts,bid,ask=map(float,row[:3])
-
-              if not (
-                  -3<=now-ts<=60 and
-                  0<bid<ask and
-                  math.isfinite(ask)
-              ):
+              if not (-3<=now-ts<=60 and 0<bid<ask and math.isfinite(ask)):
                   raise ValueError('Устаревшая цена')
-
               return bid,ask
 
-          BASE=(
-              'История Kraken 2020–09.2026\n'
-              '2447 сделок\n'
-              'Итог +5854.36 USD\n'
-              'PF 1.07\n'
-              'Просадка 4243.97 USD\n'
-              'Двойные расходы -3296.16 USD\n'
-              'Только DEMO. Без реальных ордеров.'
-          )
+          BASE='Тест Kraken 01.2020–09.2026: 2447 сделок, +5854.36 USD, PF 1.07, просадка 4243.97 USD. Двойные расходы: -3296.16 USD. Только DEMO.'
 
           STATE=Path('btc22.json')
 
           def candles(m):
               rows=market('OHLC',interval=m)[:-1]
               book={}
-
               for row in rows:
                   t=int(row[0])
                   b=Bar(*map(float,row[1:5]))
-
-                  if not valid(b):
-                      raise ValueError('OHLC')
-
+                  if not valid(b):raise ValueError('OHLC')
                   book[t]=b
-
               time.sleep(1.05)
               return book
 
           def stats(s):
               p=s.get('p')
-              mode='Нет позиции'
-
+              mode='нет позиции'
               if p:
-                  if p['entry'] is None:
-                      mode=(
-                          f"Ожидает {p['trigger']:.2f}"
-                          f" до {fmt(p['expires'])}"
-                      )
-                  else:
-                      mode=(
-                          f"Вход {p['entry']:.2f}"
-                          f" | SL {p['stop']:.2f}"
-                      )
-
+                  mode=(
+                      f"ожидает {p['trigger']:.2f} до {fmt(p['expires'])}"
+                      if p['entry'] is None else
+                      f"вход {p['entry']:.2f}, стоп {p['stop']:.2f}"
+                  )
               return (
-                  f"📊 DEMO • {mode}\n"
-                  f"Заявок {s.get('orders',0)}\n"
-                  f"Входов {s.get('fills',0)}\n"
-                  f"Закрыто {s.get('n',0)}\n"
-                  f"В плюс {s.get('wins',0)}\n"
-                  f"Исключено {s.get('unknown',0)}\n"
-                  f"Итог ${s.get('net',0):+.2f}"
+                  f"Кэш DEMO • {mode}\n"
+                  f"Заявок {s.get('orders',0)}, "
+                  f"входов {s.get('fills',0)}, "
+                  f"закрыто {s.get('n',0)}, "
+                  f"в плюс {s.get('wins',0)}\n"
+                  f"Исключено {s.get('unknown',0)}, "
+                  f"итог закрытых ${s.get('net',0):+.2f}"
               )
 
           def run():
@@ -375,22 +206,14 @@ jobs:
 
               def notify(msg):
                   try:
-                      send(
-                          '🏆 BTC PRO V22 • DEMO\n'
-                          'Kraken BTCUSD\n\n'+msg,
-                          token,
-                          chat
-                      )
+                      send('BTC PRO V22 • DEMO • Kraken\n'+msg,token,chat)
                   except Exception:
-                      sys.exit('Ошибка Telegram')
+                      sys.exit('Telegram недоступен. Проверьте секреты.')
 
-              s=(
-                  json.loads(STATE.read_text())
-                  if STATE.exists() else {}
-              )
+              s=json.loads(STATE.read_text()) if STATE.exists() else {}
 
               if os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch':
-                  notify(BASE+'\n\n'+stats(s))
+                  notify(BASE+'\n'+stats(s))
                   return
 
               start=int(time.time())
@@ -406,41 +229,27 @@ jobs:
 
               if p:
                   mins=candles(1)
-
                   if not mins or max(mins)<start-180:
                       sys.exit('Нет свежих минутных данных')
 
                   before=p['stop']
 
                   for t in sorted(mins):
-                      if t<p['next']:
-                          continue
+                      if t<p['next']:continue
 
                       if t-p['next']>300:
                           s['unknown']=s.get('unknown',0)+1
                           s.pop('p')
-
-                          notes.append(
-                              'Пропуск истории. '
-                              'Наблюдение исключено.'
-                          )
+                          notes.append('Пропуск минутной истории. Наблюдение исключено.')
                           break
 
                       prev=p['entry']
-
-                      status=advance(
-                          p,t,mins[t],hour_data(hours,t)
-                      )
-
+                      status=advance(p,t,mins[t],hour_data(hours,t))
                       p['next']=t+60
 
                       if prev is None and p['entry'] is not None:
                           s['fills']=s.get('fills',0)+1
-
-                          notes.append(
-                              f"✅ Вход модели "
-                              f"{p['entry']:.2f} • {fmt(t)}"
-                          )
+                          notes.append(f"Вход модели {p['entry']:.2f} • {fmt(t)}")
 
                       if status:
                           s.pop('p')
@@ -448,72 +257,63 @@ jobs:
                           if status=='closed':
                               s['net']=s.get('net',0)+p['net']
                               s['n']=s.get('n',0)+1
-
-                              s['wins']=(
-                                  s.get('wins',0)+
-                                  int(p['net']>0)
-                              )
-
+                              s['wins']=s.get('wins',0)+int(p['net']>0)
                               notes.append(
-                                  f"Закрытие "
-                                  f"{p['price']:.2f}\n"
-                                  f"Результат "
-                                  f"${p['net']:+.2f}\n"
-                                  f"Астана {fmt(t)}"
+                                  f"Закрытие модели {p['price']:.2f}, "
+                                  f"${p['net']:+.2f} • {fmt(t)}"
                               )
                           else:
-                              notes.append(
-                                  'Срок заявки истёк без входа.'
-                              )
+                              notes.append('Срок заявки истёк без входа.')
                           break
 
                   if 'p' in s and p['stop']!=before:
                       print('Стоп модели',p['stop'])
 
               if 'p' not in s and s.get('slot')!=slot(start):
-
-                  bid,ask=quote(
-                      market('Spread')[-1],
-                      time.time()
-                  )
-
+                  bid,ask=quote(market('Spread')[-1],time.time())
                   now=int(time.time())
                   t=now//60*60
 
                   if now-start<=90 and start//H==now//H:
-
-                      p=propose(
-                          t,
-                          bid,
-                          max(ask-bid,SPREAD),
-                          hour_data(hours,t)
-                      )
+                      p=propose(t,bid,max(ask-bid,SPREAD),hour_data(hours,t))
 
                       if p:
                           p['next']=p['active']
-
                           s.update(
-                              p=p,
-                              slot=p['slot'],
+                              p=p,slot=p['slot'],
                               orders=s.get('orders',0)+1
                           )
 
-                          side=(
-                              '🟢 BUY STOP'
-                              if p['side']==1
-                              else '🔴 SELL STOP'
-                          )
+                          side='BUY STOP' if p['side']==1 else 'SELL STOP'
 
                           notes.append(
-                              f"{side} BTCUSD\n"
-                              f"🚀 ENTRY {p['trigger']:.2f}\n"
-                              f"🛑 SL {p['initial']:.2f}\n"
+                              'Наблюдение • без реальных ордеров\n'
+                              f"{side} BTCUSD {p['trigger']:.2f}\n"
+                              f"SL {p['initial']:.2f}\n"
                               f"LOT {p['qty']:.2f}\n"
                               f"ATR30 H1 {p['atr']:.2f}\n"
-                              f"RISK ${p['risk']:.2f}\n"
-                              "PRICE LEVEL BREAKOUT\n"
-                              "TRAILING STOP ATR\n"
-                              "Без фиксированного TP\n"
-                              "Риск до свопа и разрывов\n"
+                              f"Риск модели ${p['risk']:.2f} до свопа и разрывов.\n"
+                              "Плавающий стоп без TP.\n"
                               f"Астана {fmt(t)}\n"
-                              f"Действует до {fmt
+                              f"Срок до {fmt(p['expires'])}"
+                          )
+
+              if notes:
+                  notify('\n'.join(notes+[stats(s)]))
+
+              if json.dumps(s)!=old:
+                  STATE.write_text(json.dumps(s))
+                  with open(os.environ['GITHUB_OUTPUT'],'a') as f:
+                      print('sent=yes',file=f)
+
+              print(stats(s))
+
+          run()
+
+      - uses: actions/cache/save@v4
+        if: steps.scan.outputs.sent == 'yes'
+        with:
+          path: btc22.json
+          key: btc-v22-state-${{ github.run_id }}-${{ github.run_attempt }}
+
+# END V22
