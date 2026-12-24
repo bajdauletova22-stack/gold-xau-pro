@@ -1,350 +1,519 @@
-name: BTC PRO V16 DEMO
+name: BTC PRO V22 DEMO
+
 on:
   workflow_dispatch:
   schedule:
     - cron: '2-59/5 * * * *'
+
 permissions:
   contents: read
+
 concurrency:
   group: btc-pro-v15-only
   cancel-in-progress: false
+
 jobs:
   scan:
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 4
+
     steps:
       - uses: actions/cache/restore@v4
-        if: github.event_name == 'schedule'
         with:
-          path: btc-state.json
-          key: btc-v15-state-${{ github.run_id }}-${{ github.run_attempt }}
+          path: btc22.json
+          key: btc-v22-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            btc-v15-state-
-      - uses: actions/cache/restore@v4
-        with:
-          path: btc-history.json
-          key: btc-history-v16-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: |
-            btc-history-v16-
-      - name: BTC scan or comparison test
+            btc-v22-state-
+
+      - name: BTC H1 pending DEMO
         id: scan
         env:
           TOKEN: ${{ secrets.BTC_TOKEN || secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN }}
           CHAT: ${{ secrets.BTC_CHAT_ID || secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID }}
+
         shell: python
         run: |
-          import os, sys, time, math, json, getpass, urllib.request, urllib.parse
+          import math,time,os,json,sys
+          import urllib.request,urllib.parse
+          from datetime import datetime,timezone,timedelta
           from pathlib import Path
-          from datetime import datetime, timezone, timedelta
           from typing import NamedTuple
 
-          SYMBOL = 'BTCUSD'
-          BALANCE, RISK, MIN_SCORE = 10000, .01, 4
-          AST = timezone(timedelta(hours=5))
-          STATE = Path('btc-state.json')
-          TF = ('M15','M30','H1','H4')
+          AST=timezone(timedelta(hours=5))
+          H=3600
+          D=86400
+
+          SPREAD=17.11
+          SLIP=5.0
+          BUDGET=100
 
           class Bar(NamedTuple):
-              o: float
-              h: float
-              l: float
-              c: float
+              o:float
+              h:float
+              l:float
+              c:float
 
-          def atr(b):
-              return sum(max(y.h,x.c)-min(y.l,x.c) for x,y in zip(b[-15:],b[-14:]))/14
+          def slot(t):
+              return (t+18000)//28800
 
-          def trend(b):
-              return sum(x.c for x in b[-10:])/10 - sum(x.c for x in b[-30:])/30
+          def fmt(t):
+              return datetime.fromtimestamp(
+                  t,AST
+              ).strftime('%d.%m.%Y %H:%M')
 
-          def orient(b,d):
-              return b if d==1 else [Bar(-x.o,-x.l,-x.h,-x.c) for x in b]
+          def valid(b):
+              return 0<b.l<=min(b.o,b.c)<=max(
+                  b.o,b.c
+              )<=b.h<1e8
 
-          def sweep(b):
-              level=min(x.l for x in b[-11:-1])
-              return b[-1].l < level < b[-1].c
+          def hour_data(book,t):
+              try:
+                  bars=[
+                      book[i*H]
+                      for i in range(t//H-31,t//H)
+                  ]
+              except KeyError:
+                  return None
 
-          def zones(b):
-              # Упрощённые зоны спроса. Для предложения цены зеркально отражены.
-              out=[]
-              for i in range(len(b)-35,len(b)-1):
-                  x,y,z=b[i-2:i+1]
-                  tail=b[i+1:-1]
-                  if z.l>x.h:
-                      broken=next((j for j,v in enumerate(tail) if v.c<x.h),None)
-                      if broken is None:
-                          out.append(('FVG',x.h,z.l))
-                  if z.h<x.l:
-                      flip=next((j for j,v in enumerate(tail) if v.c>x.l),None)
-                      if flip is not None and all(v.c>=z.h for v in tail[flip+1:]):
-                          out.append(('IFVG',z.h,x.l))
-                  if y.c<y.o and z.c>max(v.h for v in b[i-6:i]) and all(v.c>=y.l for v in tail):
-                      out.append(('OB',y.l,y.o))
-              return out
+              a=sum(
+                  max(v.h,u.c)-min(v.l,u.c)
+                  for u,v in zip(bars,bars[1:])
+              )/30
 
-          def size(distance):
-              # 1 BTC на лот, одна единица объёма = 0.01 лота.
-              if distance<=0: return []
-              units=min(10000,math.floor(BALANCE*RISK*100/distance))
-              for n in (5,4,3):
-                  if units>=n: return [units//n/100]*n
-              return []
+              recent=bars[-24:]
 
-          def blocked(levels,entry,a):
-              return any(lo-.15*a<=entry<=hi+.15*a or entry<lo<=entry+.8*a
-                         for lo,hi in levels)
+              fast=sum(
+                  v.c for v in recent[-8:]
+              )/8
 
-          def analyse(data,bid,ask,strict=True,fee=10):
-              if not (math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask):
-                  return 'WAIT • нет котировки'
-              a=atr(data[0])
-              spread=ask-bid
-              if a<=0 or spread>.15*a: return 'WAIT • ATR или спред'
-              reasons=[]
-              for d,side in [(1,'BUY'),(-1,'SELL')]:
-                  frames=[orient(b,d) for b in data]
-                  b,m,h,k=frames
-                  x=b[-1]
-                  if x.c<=x.o: continue
-                  entry=ask if d==1 else bid
-                  # График по Bid. Для SELL цели и стоп исполняются по Ask.
-                  p=d*bid
-                  if abs(p-x.c)>.4*a: return 'WAIT • цена ушла'
-                  high=max(v.h for v in b[-11:-1])
-                  br=x.c>high
-                  s,t=sweep(b),sweep(m)
-                  tags=[]
-                  if s: tags.append('Sweep M15')
-                  if br: tags.append('BOS' if trend(b[:-1])>=0 else 'CHoCH')
-                  if x.c>max(v.h for v in b[-21:-1]): tags.append('Donchian 20')
-                  if br and x.c-x.o>.8*a: tags.append('Momentum')
-                  support=min(v.l for v in b[-21:-1])
-                  if abs(x.l-support)<.2*a and x.c>support+.3*a: tags.append('Отбой')
-                  touched=[]
-                  obstacles=[]
-                  for name,f in zip(TF,frames):
-                      for kind,lo,hi in zones(f):
-                          if x.l<=hi and x.h>=lo and x.c>hi and p>hi and p-hi<a:
-                              touched.append((lo,hi))
-                              tags.append(name+' '+kind)
-                      obstacles.extend((-hi,-lo) for _,lo,hi in zones(orient(f,-1)) if f[-1].c<=-lo)
-                      for i in range(-20,-2):
-                          v=f[i].h
-                          if v>max(f[i-1].h,f[i+1].h) and max(r.h for r in f[i+1:])<=v:
-                              obstacles.append((v,v))
-                  if not tags: continue
-                  if t: tags.append('Sweep M30')
-                  aligns=[trend(f)>0 for f in frames[1:]]
-                  score=sum(aligns)+2*s+t+2*br+bool(touched)+(x.c-x.o>.6*a)
-                  if score<MIN_SCORE or blocked(obstacles,p,a):
-                      reasons.append('встречная зона/ликвидность' if blocked(obstacles,p,a) else f'{score}/10')
-                      continue
-                  # Новые условия фиксированы до проверки. Балл не является вероятностью.
-                  if strict and (score<6 or not aligns[1] or not aligns[2] or not (br or s or touched)):
-                      reasons.append('нужно 6/10, H1+H4 и подтверждение')
-                      continue
-                  anchor=min([v.l for v in b[-6:]]+[lo for lo,_ in touched])
-                  stop=round(d*min(anchor-.35*a,p-1.2*a)+(spread if d<0 else 0),2)
-                  dist=round(d*(entry-stop),2)
-                  cost=fee if strict else 0
-                  if strict and (dist>3*a or spread+fee>.15*dist or
-                                 any(p<lo<=p+dist+spread for lo,hi in obstacles)):
-                      reasons.append('издержки, стоп или зона перед TP1')
-                      continue
-                  lots=size(dist+cost)
-                  if not lots: return 'WAIT • объёма не хватает на 3 цели'
-                  risk=(dist+cost)*sum(lots)
-                  targets=[round(entry+d*((dist+cost)*(1+2.2*i/(len(lots)-1))+cost),2) for i in range(len(lots))]
-                  gains=[(d*(tp-entry)-cost)*lot for tp,lot in zip(targets,lots)]
-                  if min(targets+[stop])<=0 or sum(gains)<2*risk: continue
-                  lines=['BTC PRO V16 • DEMO • Kraken spot','Цена и спред Vantage могут отличаться',f'{side} BTCUSD | {score}/10',
-                         f'Вход {entry:.2f} | SL {stop:.2f} | расч. спред {spread:.2f}']
-                  lines += [f'TP{i} {tp:.2f} | {lot:.2f} lot | ${g:.2f}' for i,(tp,lot,g) in enumerate(zip(targets,lots,gains),1)]
-                  lines += [f'Всего {sum(lots):.2f} lot | риск ${risk:.2f} ({risk/BALANCE:.2%})',
-                            f'Все TP ${sum(gains):.2f} | RR 1:{sum(gains)/risk:.2f}',
-                            'Модель: доп. расходы $10/BTC за круг, без свопа',', '.join(tags),
-                            f'ATR M15 {a:.2f} | после TP1 безубыток вручную',
-                            datetime.now(AST).strftime('Астана %d.%m.%Y %H:%M:%S')]
-                  return dict(msg='\n'.join(lines),d=d,entry=entry,stop=stop,lots=lots,targets=targets,i=0,net=0)
-              return 'WAIT • '+(', '.join(reasons) or 'нет подтверждения')
+              slow=sum(
+                  v.c for v in recent
+              )/24
+
+              return (
+                  a,
+                  fast-slow,
+                  max(v.h for v in recent),
+                  min(v.l for v in recent)
+              )
+
+          def propose(t,bid,sp,h,slip=SLIP,delay=60):
+              if not h:
+                  return
+
+              a,trend,high,low=h
+
+              if not 0<sp<=min(50,.15*a) or not trend:
+                  return
+
+              d=1 if trend>0 else -1
+              level=high if d==1 else low
+
+              if not 0<=d*(level-bid)<=2*a:
+                  return
+
+              trigger=round(
+                  level+d*.08*a+
+                  (sp if d==1 else 0),2
+              )
+
+              stop=round(
+                  trigger-d*
+                  (1.55 if d==1 else 1.65)*a,2
+              )
+
+              risk=abs(trigger-stop)+2*slip
+
+              qty=math.floor(
+                  100*BUDGET/risk
+              )/100
+
+              expiry=(slot(t)+1)*28800-18000
+
+              if (
+                  qty<.01 or
+                  min(stop,trigger)<=0 or
+                  expiry-t<1800
+              ):
+                  return
+
+              return dict(
+                  t=t,
+                  slot=slot(t),
+                  expires=expiry,
+                  active=t+delay,
+                  side=d,
+                  trigger=trigger,
+                  initial=stop,
+                  stop=stop,
+                  atr=a,
+                  sp=sp,
+                  slip=slip,
+                  qty=qty,
+                  risk=risk*qty,
+                  swap=0.,
+                  moves=0,
+                  entry=None,
+                  when=None,
+                  last=t,
+                  level=level
+              )
+
+          def finish(p,t,price):
+              p['exit']=t
+              p['price']=round(price,2)
+              p['net']=(
+                  (p['price']-p['entry'])*
+                  p['side']*p['qty']-
+                  p['swap']
+              )
+
+          def advance(p,t,b,h):
+              d=p['side']
+              sp=p['sp']
+              slip=p['slip']
+
+              if p['entry'] is None:
+                  if t>=p['expires']:
+                      return 'expired'
+
+                  if t<p['active']:
+                      return
+
+                  offset=sp if d==1 else 0.
+
+                  if d*(
+                      (b.h if d==1 else b.l)
+                      +offset-p['trigger']
+                  )<0:
+                      return
+
+                  p['entry']=round(
+                      d*max(
+                          d*p['trigger'],
+                          d*(b.o+offset)
+                      )+d*slip,2
+                  )
+
+                  p['when']=t
+                  p['best']=d*p['entry']
+
+              elif d==1:
+                  rollover=p['last']//D*D+22*H
+
+                  if rollover<=p['last']:
+                      rollover+=D
+
+                  while rollover<=t:
+                      wd=(rollover//D+3)%7
+
+                      p['swap']+=(
+                          b.o*p['qty']*.20/360*
+                          (1,1,1,1,3,0,0)[wd]
+                      )
+
+                      rollover+=D
+
+              p['last']=t
+
+              offset=sp if d<0 else 0
+
+              adverse=(
+                  b.l if d==1 else b.h
+              )+offset
+
+              if d*(adverse-p['stop'])<=0:
+
+                  px=(
+                      d*p['stop']
+                      if p['when']==t
+                      else min(
+                          d*p['stop'],
+                          d*(b.o+offset)
+                      )
+                  )
+
+                  finish(p,t,d*px-d*slip)
+                  return 'closed'
+
+              p['best']=max(
+                  p['best'],
+                  d*((b.h if d==1 else b.l)+offset)
+              )
+
+              a=h[0] if h and h[0]>0 else p['atr']
+
+              if p['best']-d*p['entry']>=.8*p['atr']:
+
+                  new=round(
+                      max(
+                          d*p['entry'],
+                          p['best']-1.1*a
+                      ),2
+                  )
+
+                  if new>d*p['stop']:
+                      p['stop']=d*new
+                      p['moves']+=1
 
           def send(msg,token,chat):
               print(msg,flush=True)
-              if token:
-                  body=urllib.parse.urlencode(dict(chat_id=chat,text=msg)).encode()
-                  with urllib.request.urlopen('https://api.telegram.org/bot'+token+'/sendMessage',body,timeout=12) as r:
-                      if not json.load(r)['ok']: raise RuntimeError('Telegram')
 
-          def market(route, **args):
-              query=urllib.parse.urlencode(dict(pair='XBTUSD',**args))
-              url='https://api.kraken.com/0/public/'+route+'?'+query
-              with urllib.request.urlopen(url,timeout=12) as r:
+              body=urllib.parse.urlencode(
+                  dict(chat_id=chat,text=msg)
+              ).encode()
+
+              url=(
+                  'https://api.telegram.org/bot'
+                  +token+'/sendMessage'
+              )
+
+              with urllib.request.urlopen(
+                  url,body,timeout=12
+              ) as r:
+                  if not json.load(r)['ok']:
+                      raise RuntimeError('Telegram')
+
+          def market(route,**args):
+              query=urllib.parse.urlencode(
+                  dict(pair='XBTUSD',**args)
+              )
+
+              url=(
+                  'https://api.kraken.com/0/public/'
+                  +route+'?'+query
+              )
+
+              with urllib.request.urlopen(
+                  url,timeout=12
+              ) as r:
                   obj=json.load(r)
-              if obj['error']: raise ValueError('Kraken')
-              rows,=[v for k,v in obj['result'].items() if k!='last']
+
+              if obj['error']:
+                  raise ValueError('Kraken')
+
+              rows,=[
+                  v for k,v in obj['result'].items()
+                  if k!='last'
+              ]
+
               return rows
 
           def quote(row,now):
               ts,bid,ask=map(float,row[:3])
-              if not (-3<=now-ts<=60 and 0<bid<ask and math.isfinite(ask)):
-                  raise ValueError('устаревшая цена')
+
+              if not (
+                  -3<=now-ts<=60 and
+                  0<bid<ask and
+                  math.isfinite(ask)
+              ):
+                  raise ValueError('Устаревшая цена')
+
               return bid,ask
 
-          # Допущения на 1 BTC за круг. Заменить по статистике собственных исполнений.
-          SPREAD, EXTRA = 17.11, 10.0
-          PERIODS=(15,30,60,240)
-          HIST=Path('btc-history.json')
+          BASE=(
+              'История Kraken 2020–09.2026\n'
+              '2447 сделок\n'
+              'Итог +5854.36 USD\n'
+              'PF 1.07\n'
+              'Просадка 4243.97 USD\n'
+              'Двойные расходы -3296.16 USD\n'
+              'Только DEMO. Без реальных ордеров.'
+          )
 
-          def fetch(ts):
-              hist=json.loads(HIST.read_text()) if HIST.exists() else {}
-              data=[]
-              for m in reversed(PERIODS):
-                  step=m*60
-                  end=ts//step*step
-                  rows=market('OHLC',interval=m)
-                  old={int(t):Bar(*r) for t,r in hist.get(str(m),{}).items() if int(t)>=end-200*86400}
-                  for row in rows:
-                      t=int(row[0])
-                      if t>=end: continue
-                      b=Bar(*map(float,row[1:5]))
-                      if not (all(math.isfinite(p) for p in b) and 0<b.l<=min(b.o,b.c)<=max(b.o,b.c)<=b.h):
-                          raise ValueError('OHLC')
-                      old[t]=b
-                  seq={}
-                  for t in range(end-step,end-201*86400,-step):
-                      if t not in old: break
-                      seq[t]=old[t]
-                  if len(seq)<80: raise ValueError('Недостаточно непрерывных данных '+str(m))
-                  data.insert(0,seq)
-                  time.sleep(1.1)
-              return data
+          STATE=Path('btc22.json')
 
-          def frames(data,t):
-              return [[book[i*step] for i in range(t//step-80,t//step)]
-                      for book,step in zip(data,(900,1800,3600,14400))]
+          def candles(m):
+              rows=market('OHLC',interval=m)[:-1]
+              book={}
 
-          def settle(tr,b,spread,extra):
-              # История сделок моделируется как Bid. Для короткой позиции закрытие по Ask.
-              d=tr['d']
-              v=orient([b],d)[0]
-              off=0 if d==1 else -spread
-              low,high,op=v.l+off,v.h+off,v.o+off
-              def take(price):
-                  tr['net']+=(price-d*tr['entry']-extra)*tr['lots'][tr['i']]
-                  tr['i']+=1
-              def finish(price):
-                  while tr['i']<len(tr['lots']): take(price)
-                  return tr['net']
-              # При неоднозначности внутри свечи считаем худший порядок исполнения.
-              sl=d*tr['stop']
-              if low<=sl: return finish(min(sl,op))
-              while tr['i']<len(tr['lots']) and high>=d*tr['targets'][tr['i']]:
-                  take(d*tr['targets'][tr['i']])
-                  if tr['i']==1:
-                      tr['stop']=tr['entry']
-                      if low<=d*tr['entry']: return finish(d*tr['entry'])
-              if tr['i']==len(tr['lots']): return tr['net']
-              return None
+              for row in rows:
+                  t=int(row[0])
+                  b=Bar(*map(float,row[1:5]))
 
-          def replay(data,start,end,strict,mult=1):
-              spread=SPREAD*mult
-              fee=EXTRA*mult
-              pnl=[]
-              trade=None
-              last=-999999
-              counts={}
-              for t in range(start,end,900):
-                  b=data[0][t]
-                  day=datetime.fromtimestamp(t,AST).date()
-                  if not trade and counts.get(day,0)<3 and t-last>=3600:
-                      result=analyse(frames(data,t),b.o,b.o+spread,strict,fee)
-                      if isinstance(result,dict):
-                          trade=result
-                          counts[day]=counts.get(day,0)+1
-                          last=t
-                  if trade:
-                      val=settle(trade,b,spread,fee)
-                      if val is not None:
-                          pnl.append(val)
-                          trade=None
-              mark=0
-              if trade:
-                  close=data[0][end-900].c+(spread if trade['d']==-1 else 0)
-                  mark=trade['net']+sum(trade['lots'][trade['i']:])*(trade['d']*(close-trade['entry'])-fee)
-              return pnl,mark,trade is not None
+                  if not valid(b):
+                      raise ValueError('OHLC')
 
-          def report(name,result):
-              pnl,mark,opened=result
-              total=peak=dd=0
-              for v in pnl+([mark] if opened else []):
-                  total+=v
-                  peak=max(peak,total)
-                  dd=max(dd,peak-total)
-              plus=sum(x for x in pnl if x>0)
-              minus=-sum(x for x in pnl if x<0)
-              pf=f'{plus/minus:.2f}' if minus else '—'
-              return (f'{name} • закрыто {len(pnl)}, из них в плюс {sum(x>0 for x in pnl)}\n'
-                      f'Итог ${total:+.2f} | PF {pf} | просадка ${dd:.2f}'+
-                      (f' | в т.ч. открытая ${mark:+.2f}' if opened else ''))
+                  book[t]=b
 
-          def backtest(data,end):
-              first=max(min(f)+m*60*80 for f,m in zip(data,PERIODS))
-              start=max(first,end-180*86400)
-              if end-start<86400: raise ValueError('Мало данных для теста')
-              stamp=lambda t:datetime.fromtimestamp(t,AST).strftime('%d.%m.%y %H:%M')
-              return '\n'.join(['BTC PRO V16 • DEMO • тест Kraken',stamp(start)+' — '+stamp(end)+' Астана',
-                  report('V15',replay(data,start,end,False)),
-                  report('V16',replay(data,start,end,True)),
-                  report('V16 ×2 издержки',replay(data,start,end,True,2)),
-                  'USD • спред 17.11 + прочие 10 на 1 BTC за круг. Без свопа.',
-                  'Вход на открытии M15, одна позиция, после TP1 стоп на вход. Просадка по закрытиям и финальной оценке.',
-                  'Модель, не исполнение Vantage. Новые входы каждые 5 минут в тесте не воспроизводятся.'])
+              time.sleep(1.05)
+              return book
+
+          def stats(s):
+              p=s.get('p')
+              mode='Нет позиции'
+
+              if p:
+                  if p['entry'] is None:
+                      mode=(
+                          f"Ожидает {p['trigger']:.2f}"
+                          f" до {fmt(p['expires'])}"
+                      )
+                  else:
+                      mode=(
+                          f"Вход {p['entry']:.2f}"
+                          f" | SL {p['stop']:.2f}"
+                      )
+
+              return (
+                  f"📊 DEMO • {mode}\n"
+                  f"Заявок {s.get('orders',0)}\n"
+                  f"Входов {s.get('fills',0)}\n"
+                  f"Закрыто {s.get('n',0)}\n"
+                  f"В плюс {s.get('wins',0)}\n"
+                  f"Исключено {s.get('unknown',0)}\n"
+                  f"Итог ${s.get('net',0):+.2f}"
+              )
 
           def run():
-              token,chat=os.getenv('TOKEN'),os.getenv('CHAT')
-              if not token or not chat: sys.exit('Проверьте секреты Telegram')
-              manual=os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
-              ts=int(time.time())
-              end=ts//900*900
-              data=fetch(ts)
-              state=json.loads(STATE.read_text()) if STATE.exists() else {}
-              day=datetime.now(AST).date().isoformat()
-              count=state.get('count',0) if state.get('day')==day else 0
-              def notify(msg):
-                  try: send(msg,token,chat)
-                  except Exception: sys.exit('Ошибка отправки Telegram')
-              def flag(name):
-                  with open(os.environ['GITHUB_OUTPUT'],'a') as out: print(name+'=yes',file=out)
-              if manual:
-                  notify(backtest(data,end))
-                  return
-              if state.get('archive')!=day or not HIST.exists():
-                  HIST.write_text(json.dumps(dict(zip(map(str,PERIODS),data))))
-                  state['archive']=day
-                  flag('archive')
-              bid,ask=quote(market('Spread')[-1],time.time())
-              # Спред Kraken не подменяет реальную спецификацию брокера.
-              est=max(SPREAD,ask-bid)
-              result=analyse(frames(data,end),bid,bid+est,True,EXTRA)
-              if int(time.time())//900*900!=end or time.time()-ts>90:
-                  print('WAIT • смена свечи')
-              elif count>=3 or time.time()-state.get('sent',0)<3600:
-                  print('WAIT • 3 в сутки или пауза 60 мин')
-              elif isinstance(result,dict):
-                  notify(result['msg'])
-                  state.update(day=day,count=count+1,sent=int(time.time()))
-                  flag('sent')
-              else: print(result)
-              STATE.write_text(json.dumps(state))
+              token=os.getenv('TOKEN')
+              chat=os.getenv('CHAT')
 
-          run()
-      - uses: actions/cache/save@v4
-        if: steps.scan.outputs.sent == 'yes' || steps.scan.outputs.archive == 'yes'
-        with:
-          path: btc-state.json
-          key: btc-v15-state-${{ github.run_id }}-${{ github.run_attempt }}
-      - uses: actions/cache/save@v4
-        if: steps.scan.outputs.archive == 'yes'
-        with:
-          path: btc-history.json
-          key: btc-history-v16-${{ github.run_id }}-${{ github.run_attempt }}
+              if not token or not chat:
+                  sys.exit('Проверьте секреты Telegram')
+
+              def notify(msg):
+                  try:
+                      send(
+                          '🏆 BTC PRO V22 • DEMO\n'
+                          'Kraken BTCUSD\n\n'+msg,
+                          token,
+                          chat
+                      )
+                  except Exception:
+                      sys.exit('Ошибка Telegram')
+
+              s=(
+                  json.loads(STATE.read_text())
+                  if STATE.exists() else {}
+              )
+
+              if os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch':
+                  notify(BASE+'\n\n'+stats(s))
+                  return
+
+              start=int(time.time())
+              old=json.dumps(s)
+              notes=[]
+              p=s.get('p')
+
+              if not p and s.get('slot')==slot(start):
+                  print(stats(s))
+                  return
+
+              hours=candles(60)
+
+              if p:
+                  mins=candles(1)
+
+                  if not mins or max(mins)<start-180:
+                      sys.exit('Нет свежих минутных данных')
+
+                  before=p['stop']
+
+                  for t in sorted(mins):
+                      if t<p['next']:
+                          continue
+
+                      if t-p['next']>300:
+                          s['unknown']=s.get('unknown',0)+1
+                          s.pop('p')
+
+                          notes.append(
+                              'Пропуск истории. '
+                              'Наблюдение исключено.'
+                          )
+                          break
+
+                      prev=p['entry']
+
+                      status=advance(
+                          p,t,mins[t],hour_data(hours,t)
+                      )
+
+                      p['next']=t+60
+
+                      if prev is None and p['entry'] is not None:
+                          s['fills']=s.get('fills',0)+1
+
+                          notes.append(
+                              f"✅ Вход модели "
+                              f"{p['entry']:.2f} • {fmt(t)}"
+                          )
+
+                      if status:
+                          s.pop('p')
+
+                          if status=='closed':
+                              s['net']=s.get('net',0)+p['net']
+                              s['n']=s.get('n',0)+1
+
+                              s['wins']=(
+                                  s.get('wins',0)+
+                                  int(p['net']>0)
+                              )
+
+                              notes.append(
+                                  f"Закрытие "
+                                  f"{p['price']:.2f}\n"
+                                  f"Результат "
+                                  f"${p['net']:+.2f}\n"
+                                  f"Астана {fmt(t)}"
+                              )
+                          else:
+                              notes.append(
+                                  'Срок заявки истёк без входа.'
+                              )
+                          break
+
+                  if 'p' in s and p['stop']!=before:
+                      print('Стоп модели',p['stop'])
+
+              if 'p' not in s and s.get('slot')!=slot(start):
+
+                  bid,ask=quote(
+                      market('Spread')[-1],
+                      time.time()
+                  )
+
+                  now=int(time.time())
+                  t=now//60*60
+
+                  if now-start<=90 and start//H==now//H:
+
+                      p=propose(
+                          t,
+                          bid,
+                          max(ask-bid,SPREAD),
+                          hour_data(hours,t)
+                      )
+
+                      if p:
+                          p['next']=p['active']
+
+                          s.update(
+                              p=p,
+                              slot=p['slot'],
+                              orders=s.get('orders',0)+1
+                          )
+
+                          side=(
+                              '🟢 BUY STOP'
+                              if p['side']==1
+                              else '🔴 SELL STOP'
+                          )
+
+                          notes.append(
+                              f"{side} BTCUSD\n"
+                              f"🚀 ENTRY {p['trigger']:.2f}\n"
+                              f"🛑 SL {p['initial']:.2f}\n"
+                              f"LOT {p['qty']:.2f}\n"
+                              f"ATR30 H1 {p['atr']:.2f}\n"
+                              f"RISK ${p['risk']:.2f}\n"
+                              "PRICE LEVEL BREAKOUT\n"
+                              "TRAILING STOP ATR\n"
+                              "Без фиксированного TP\n"
+                              "Риск до свопа и разрывов\n"
+                              f"Астана {fmt(t)}\n"
+                              f"Действует до {fmt
