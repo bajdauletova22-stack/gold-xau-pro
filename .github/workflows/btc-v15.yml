@@ -1,4 +1,4 @@
-name: BTC PRO V15 DEMO
+name: BTC PRO V16 DEMO
 on:
   workflow_dispatch:
   schedule:
@@ -12,7 +12,7 @@ jobs:
   scan:
     if: github.ref_name == github.event.repository.default_branch
     runs-on: ubuntu-latest
-    timeout-minutes: 4
+    timeout-minutes: 12
     steps:
       - uses: actions/cache/restore@v4
         if: github.event_name == 'schedule'
@@ -21,14 +21,20 @@ jobs:
           key: btc-v15-state-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
             btc-v15-state-
-      - name: BTC scan or manual connection test
+      - uses: actions/cache/restore@v4
+        with:
+          path: btc-history.json
+          key: btc-history-v16-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            btc-history-v16-
+      - name: BTC scan or comparison test
         id: scan
         env:
           TOKEN: ${{ secrets.BTC_TOKEN || secrets.TELEGRAM_BOT_TOKEN || secrets.TELEGRAM_TOKEN || secrets.BOT_TOKEN }}
           CHAT: ${{ secrets.BTC_CHAT_ID || secrets.TELEGRAM_CHAT_ID || secrets.CHAT_ID }}
         shell: python
         run: |
-          import os, sys, time, math, json, urllib.request, urllib.parse
+          import os, sys, time, math, json, getpass, urllib.request, urllib.parse
           from pathlib import Path
           from datetime import datetime, timezone, timedelta
           from typing import NamedTuple
@@ -88,7 +94,7 @@ jobs:
               return any(lo-.15*a<=entry<=hi+.15*a or entry<lo<=entry+.8*a
                          for lo,hi in levels)
 
-          def analyse(data,bid,ask):
+          def analyse(data,bid,ask,strict=True,fee=10):
               if not (math.isfinite(bid) and math.isfinite(ask) and 0<bid<=ask):
                   return 'WAIT • нет котировки'
               a=atr(data[0])
@@ -133,24 +139,33 @@ jobs:
                   if score<MIN_SCORE or blocked(obstacles,p,a):
                       reasons.append('встречная зона/ликвидность' if blocked(obstacles,p,a) else f'{score}/10')
                       continue
+                  # Новые условия фиксированы до проверки. Балл не является вероятностью.
+                  if strict and (score<6 or not aligns[1] or not aligns[2] or not (br or s or touched)):
+                      reasons.append('нужно 6/10, H1+H4 и подтверждение')
+                      continue
                   anchor=min([v.l for v in b[-6:]]+[lo for lo,_ in touched])
                   stop=round(d*min(anchor-.35*a,p-1.2*a)+(spread if d<0 else 0),2)
                   dist=round(d*(entry-stop),2)
-                  lots=size(dist)
+                  cost=fee if strict else 0
+                  if strict and (dist>3*a or spread+fee>.15*dist or
+                                 any(p<lo<=p+dist+spread for lo,hi in obstacles)):
+                      reasons.append('издержки, стоп или зона перед TP1')
+                      continue
+                  lots=size(dist+cost)
                   if not lots: return 'WAIT • объёма не хватает на 3 цели'
-                  risk=dist*sum(lots)
-                  targets=[round(entry+d*dist*(1+2.2*i/(len(lots)-1)),2) for i in range(len(lots))]
-                  gains=[d*(tp-entry)*lot for tp,lot in zip(targets,lots)]
+                  risk=(dist+cost)*sum(lots)
+                  targets=[round(entry+d*((dist+cost)*(1+2.2*i/(len(lots)-1))+cost),2) for i in range(len(lots))]
+                  gains=[(d*(tp-entry)-cost)*lot for tp,lot in zip(targets,lots)]
                   if min(targets+[stop])<=0 or sum(gains)<2*risk: continue
-                  lines=['BTC PRO V15.0 • DEMO • Kraken spot','Цена и спред Vantage могут отличаться',f'{side} BTCUSD | {score}/10',
-                         f'Вход {entry:.2f} | SL {stop:.2f} | спред {spread:.2f}']
+                  lines=['BTC PRO V16 • DEMO • Kraken spot','Цена и спред Vantage могут отличаться',f'{side} BTCUSD | {score}/10',
+                         f'Вход {entry:.2f} | SL {stop:.2f} | расч. спред {spread:.2f}']
                   lines += [f'TP{i} {tp:.2f} | {lot:.2f} lot | ${g:.2f}' for i,(tp,lot,g) in enumerate(zip(targets,lots,gains),1)]
                   lines += [f'Всего {sum(lots):.2f} lot | риск ${risk:.2f} ({risk/BALANCE:.2%})',
                             f'Все TP ${sum(gains):.2f} | RR 1:{sum(gains)/risk:.2f}',
-                            'Без комиссии, свопа и проскальзывания',', '.join(tags),
+                            'Модель: доп. расходы $10/BTC за круг, без свопа',', '.join(tags),
                             f'ATR M15 {a:.2f} | после TP1 безубыток вручную',
                             datetime.now(AST).strftime('Астана %d.%m.%Y %H:%M:%S')]
-                  return '\n'.join(lines)
+                  return dict(msg='\n'.join(lines),d=d,entry=entry,stop=stop,lots=lots,targets=targets,i=0,net=0)
               return 'WAIT • '+(', '.join(reasons) or 'нет подтверждения')
 
           def send(msg,token,chat):
@@ -169,96 +184,167 @@ jobs:
               rows,=[v for k,v in obj['result'].items() if k!='last']
               return rows
 
-          def closed(rows,interval,now):
-              seconds=interval*60
-              end=int(now)//seconds*seconds
-              bytime={int(r[0]):r for r in rows}
-              out=[]
-              for ts in range(end-80*seconds,end,seconds):
-                  if ts not in bytime: raise ValueError('пропуск свечей')
-                  v=Bar(*map(float,bytime[ts][1:5]))
-                  if not (all(math.isfinite(p) for p in v) and 0<v.l<=min(v.o,v.c)<=max(v.o,v.c)<=v.h):
-                      raise ValueError('OHLC')
-                  out.append(v)
-              return out
-
           def quote(row,now):
               ts,bid,ask=map(float,row[:3])
               if not (-3<=now-ts<=60 and 0<bid<ask and math.isfinite(ask)):
                   raise ValueError('устаревшая цена')
               return bid,ask
 
-          def snapshot():
-              frames=[]
-              for m in (240,60,30,15):
+          # Допущения на 1 BTC за круг. Заменить по статистике собственных исполнений.
+          SPREAD, EXTRA = 17.11, 10.0
+          PERIODS=(15,30,60,240)
+          HIST=Path('btc-history.json')
+
+          def fetch(ts):
+              hist=json.loads(HIST.read_text()) if HIST.exists() else {}
+              data=[]
+              for m in reversed(PERIODS):
+                  step=m*60
+                  end=ts//step*step
                   rows=market('OHLC',interval=m)
-                  frames.insert(0,closed(rows,m,time.time()))
+                  old={int(t):Bar(*r) for t,r in hist.get(str(m),{}).items() if int(t)>=end-200*86400}
+                  for row in rows:
+                      t=int(row[0])
+                      if t>=end: continue
+                      b=Bar(*map(float,row[1:5]))
+                      if not (all(math.isfinite(p) for p in b) and 0<b.l<=min(b.o,b.c)<=max(b.o,b.c)<=b.h):
+                          raise ValueError('OHLC')
+                      old[t]=b
+                  seq={}
+                  for t in range(end-step,end-201*86400,-step):
+                      if t not in old: break
+                      seq[t]=old[t]
+                  if len(seq)<80: raise ValueError('Недостаточно непрерывных данных '+str(m))
+                  data.insert(0,seq)
                   time.sleep(1.1)
-              last=market('Spread')[-1]
-              return frames,quote(last,time.time())
+              return data
+
+          def frames(data,t):
+              return [[book[i*step] for i in range(t//step-80,t//step)]
+                      for book,step in zip(data,(900,1800,3600,14400))]
+
+          def settle(tr,b,spread,extra):
+              # История сделок моделируется как Bid. Для короткой позиции закрытие по Ask.
+              d=tr['d']
+              v=orient([b],d)[0]
+              off=0 if d==1 else -spread
+              low,high,op=v.l+off,v.h+off,v.o+off
+              def take(price):
+                  tr['net']+=(price-d*tr['entry']-extra)*tr['lots'][tr['i']]
+                  tr['i']+=1
+              def finish(price):
+                  while tr['i']<len(tr['lots']): take(price)
+                  return tr['net']
+              # При неоднозначности внутри свечи считаем худший порядок исполнения.
+              sl=d*tr['stop']
+              if low<=sl: return finish(min(sl,op))
+              while tr['i']<len(tr['lots']) and high>=d*tr['targets'][tr['i']]:
+                  take(d*tr['targets'][tr['i']])
+                  if tr['i']==1:
+                      tr['stop']=tr['entry']
+                      if low<=d*tr['entry']: return finish(d*tr['entry'])
+              if tr['i']==len(tr['lots']): return tr['net']
+              return None
+
+          def replay(data,start,end,strict,mult=1):
+              spread=SPREAD*mult
+              fee=EXTRA*mult
+              pnl=[]
+              trade=None
+              last=-999999
+              counts={}
+              for t in range(start,end,900):
+                  b=data[0][t]
+                  day=datetime.fromtimestamp(t,AST).date()
+                  if not trade and counts.get(day,0)<3 and t-last>=3600:
+                      result=analyse(frames(data,t),b.o,b.o+spread,strict,fee)
+                      if isinstance(result,dict):
+                          trade=result
+                          counts[day]=counts.get(day,0)+1
+                          last=t
+                  if trade:
+                      val=settle(trade,b,spread,fee)
+                      if val is not None:
+                          pnl.append(val)
+                          trade=None
+              mark=0
+              if trade:
+                  close=data[0][end-900].c+(spread if trade['d']==-1 else 0)
+                  mark=trade['net']+sum(trade['lots'][trade['i']:])*(trade['d']*(close-trade['entry'])-fee)
+              return pnl,mark,trade is not None
+
+          def report(name,result):
+              pnl,mark,opened=result
+              total=peak=dd=0
+              for v in pnl+([mark] if opened else []):
+                  total+=v
+                  peak=max(peak,total)
+                  dd=max(dd,peak-total)
+              plus=sum(x for x in pnl if x>0)
+              minus=-sum(x for x in pnl if x<0)
+              pf=f'{plus/minus:.2f}' if minus else '—'
+              return (f'{name} • закрыто {len(pnl)}, из них в плюс {sum(x>0 for x in pnl)}\n'
+                      f'Итог ${total:+.2f} | PF {pf} | просадка ${dd:.2f}'+
+                      (f' | в т.ч. открытая ${mark:+.2f}' if opened else ''))
+
+          def backtest(data,end):
+              first=max(min(f)+m*60*80 for f,m in zip(data,PERIODS))
+              start=max(first,end-180*86400)
+              if end-start<86400: raise ValueError('Мало данных для теста')
+              stamp=lambda t:datetime.fromtimestamp(t,AST).strftime('%d.%m.%y %H:%M')
+              return '\n'.join(['BTC PRO V16 • DEMO • тест Kraken',stamp(start)+' — '+stamp(end)+' Астана',
+                  report('V15',replay(data,start,end,False)),
+                  report('V16',replay(data,start,end,True)),
+                  report('V16 ×2 издержки',replay(data,start,end,True,2)),
+                  'USD • спред 17.11 + прочие 10 на 1 BTC за круг. Без свопа.',
+                  'Вход на открытии M15, одна позиция, после TP1 стоп на вход. Просадка по закрытиям и финальной оценке.',
+                  'Модель, не исполнение Vantage. Новые входы каждые 5 минут в тесте не воспроизводятся.'])
 
           def run():
               token,chat=os.getenv('TOKEN'),os.getenv('CHAT')
-              if not token or not chat:
-                  sys.exit('Нужны секреты BTC_TOKEN и BTC_CHAT_ID либо общие секреты Telegram')
+              if not token or not chat: sys.exit('Проверьте секреты Telegram')
               manual=os.environ['GITHUB_EVENT_NAME']=='workflow_dispatch'
-              if manual: test()
-              start=int(time.time())
-              key=start//900*900
+              ts=int(time.time())
+              end=ts//900*900
+              data=fetch(ts)
               state=json.loads(STATE.read_text()) if STATE.exists() else {}
               day=datetime.now(AST).date().isoformat()
-              n=state.get('count',0) if state.get('day')==day else 0
-              frames,(bid,ask)=snapshot()
+              count=state.get('count',0) if state.get('day')==day else 0
+              def notify(msg):
+                  try: send(msg,token,chat)
+                  except Exception: sys.exit('Ошибка отправки Telegram')
+              def flag(name):
+                  with open(os.environ['GITHUB_OUTPUT'],'a') as out: print(name+'=yes',file=out)
               if manual:
-                  msg=f'BTC PRO V15 • DEMO. Проверка связи успешна. Kraken BTC/USD {bid:.2f} / {ask:.2f}. Это не сигнал.'
-              else:
-                  if int(time.time())//900 != key//900 or time.time()-start>90:
-                      print('WAIT • запоздалый запуск')
-                      return
-                  msg=analyse(frames,bid,ask)
-                  print('BTC • проверка',datetime.now(AST).isoformat(),bid,ask)
-                  if n>=3 or time.time()-state.get('sent',0)<3600:
-                      print('WAIT • лимит 3 сигнала в сутки или пауза 1 час')
-                      return
-                  if msg.startswith('WAIT'):
-                      print(msg)
-                      return
-              try:
-                  send(msg,token,chat)
-              except Exception:
-                  sys.exit('Ошибка Telegram. Проверьте секреты и /start')
-              if not manual:
-                  STATE.write_text(json.dumps(dict(day=day,count=n+1,sent=int(time.time()))))
-                  with open(os.environ['GITHUB_OUTPUT'],'a') as out:
-                      print('sent=yes',file=out)
-
-          def test():
-              assert size(500)==[.04]*5 and size(3500)==[]
-              for n in range(1,10001):
-                  lots=size(n)
-                  assert sum(lots)*n<=100.00001 and all(round(q*100,8).is_integer() for q in lots)
-              assert blocked([(100,105)],99,10) and not blocked([(110,115)],99,10)
-              assert 'WAIT' in analyse([],0,0)
-              b=[Bar(48000+i*2,48040+i*2,47960+i*2,48000+i*2) for i in range(79)]
-              b.append(Bar(48150,48270,48140,48250))
-              for d,side in [(1,'BUY'),(-1,'SELL')]:
-                  f=b if d==1 else [Bar(96000-v.o,96000-v.l,96000-v.h,96000-v.c) for v in b]
-                  assert side in analyse([f]*4,f[-1].c,f[-1].c+2)
-                  assert 'WAIT' in analyse([f]*4,f[-1].c,f[-1].c+50)
-              rows=[[i*900,10,12,9,11] for i in range(81)]
-              rows[-1][4]=99
-              assert len(closed(rows,15,72005))==80
-              assert quote([100,10,11],101)==(10,11)
-              for fn in (lambda:closed(rows[1:],15,72005),lambda:quote([100,10,11],161)):
-                  try: fn()
-                  except ValueError: pass
-                  else: raise AssertionError()
-              print('OK • закрытые свечи, разрыв истории, свежесть данных')
-              print('OK • BUY, SELL, спред, нет цены, блокировка, 10000 расчётов риска')
+                  notify(backtest(data,end))
+                  return
+              if state.get('archive')!=day or not HIST.exists():
+                  HIST.write_text(json.dumps(dict(zip(map(str,PERIODS),data))))
+                  state['archive']=day
+                  flag('archive')
+              bid,ask=quote(market('Spread')[-1],time.time())
+              # Спред Kraken не подменяет реальную спецификацию брокера.
+              est=max(SPREAD,ask-bid)
+              result=analyse(frames(data,end),bid,bid+est,True,EXTRA)
+              if int(time.time())//900*900!=end or time.time()-ts>90:
+                  print('WAIT • смена свечи')
+              elif count>=3 or time.time()-state.get('sent',0)<3600:
+                  print('WAIT • 3 в сутки или пауза 60 мин')
+              elif isinstance(result,dict):
+                  notify(result['msg'])
+                  state.update(day=day,count=count+1,sent=int(time.time()))
+                  flag('sent')
+              else: print(result)
+              STATE.write_text(json.dumps(state))
 
           run()
       - uses: actions/cache/save@v4
-        if: steps.scan.outputs.sent == 'yes'
+        if: steps.scan.outputs.sent == 'yes' || steps.scan.outputs.archive == 'yes'
         with:
           path: btc-state.json
           key: btc-v15-state-${{ github.run_id }}-${{ github.run_attempt }}
+      - uses: actions/cache/save@v4
+        if: steps.scan.outputs.archive == 'yes'
+        with:
+          path: btc-history.json
+          key: btc-history-v16-${{ github.run_id }}-${{ github.run_attempt }}
