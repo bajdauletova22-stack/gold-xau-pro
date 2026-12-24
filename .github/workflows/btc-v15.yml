@@ -2,7 +2,7 @@ name: BTC PRO V15 DEMO
 on:
   workflow_dispatch:
   schedule:
-    - cron: '2,17,32,47 * * * *'
+    - cron: '2-59/5 * * * *'
 permissions:
   contents: read
 concurrency:
@@ -208,17 +208,18 @@ jobs:
               state=json.loads(STATE.read_text()) if STATE.exists() else {}
               day=datetime.now(AST).date().isoformat()
               n=state.get('count',0) if state.get('day')==day else 0
-              if not manual and (n>=3 or key-state.get('sent',0)<3600 or start-key>300):
-                  print('WAIT • лимит, пауза или задержка больше пяти минут')
-                  return
               frames,(bid,ask)=snapshot()
               if manual:
                   msg=f'BTC PRO V15 • DEMO. Проверка связи успешна. Kraken BTC/USD {bid:.2f} / {ask:.2f}. Это не сигнал.'
               else:
-                  if not 0<=time.time()-key<=300:
+                  if int(time.time())//900 != key//900 or time.time()-start>90:
                       print('WAIT • запоздалый запуск')
                       return
                   msg=analyse(frames,bid,ask)
+                  print('BTC • проверка',datetime.now(AST).isoformat(),bid,ask)
+                  if n>=3 or time.time()-state.get('sent',0)<3600:
+                      print('WAIT • лимит 3 сигнала в сутки или пауза 1 час')
+                      return
                   if msg.startswith('WAIT'):
                       print(msg)
                       return
@@ -227,7 +228,7 @@ jobs:
               except Exception:
                   sys.exit('Ошибка Telegram. Проверьте секреты и /start')
               if not manual:
-                  STATE.write_text(json.dumps(dict(day=day,count=n+1,sent=key)))
+                  STATE.write_text(json.dumps(dict(day=day,count=n+1,sent=int(time.time()))))
                   with open(os.environ['GITHUB_OUTPUT'],'a') as out:
                       print('sent=yes',file=out)
 
